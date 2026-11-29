@@ -1,7 +1,8 @@
 /* 정책: 상태를 보고 모터 힘을 고르는 작은 신경망.
  *
  * s2r/export_app.py 가 rev11 실기 보정 환경에서 학습한 SB3 정책의 가중치를 그대로 내보낸 것을 읽습니다.
- * 블록으로 만든 규칙은 가운데 칸(sac_s1e1, 1단계에서 쓴 보상)에서 출발해 고쳐 배웁니다.
+ * 블록으로 만든 규칙은 바탕 정책 base_sac_s0(assets/base_sac_s0.js, rev22 실기 시험에 쓴 정책)에서 출발해 고쳐 배웁니다.
+ * 그 파일이 없으면 가운데 칸(sac_s1e1)에서 출발합니다.
  * 층이 둘(64×64)뿐이라 행렬곱 세 번이면 끝나고, 별도 런타임이 필요 없습니다.
  *   off-policy(SAC 등): ReLU 두 층 → tanh 로 눌러서 −1…1
  *   on-policy(PPO 등):  tanh 두 층 → 그대로 쓰고 −1…1 로 자름
@@ -87,6 +88,7 @@
       if (best) return { spec: best, exact: false };
     }
     var keys = Object.keys(bank);
+    if (bank.base_sac_s0) return { spec: bank.base_sac_s0, exact: false };
     if (bank.sac_s1e1) return { spec: bank.sac_s1e1, exact: false };
     var pref = keys.filter(function (k) { return k.indexOf("sac") === 0; })[0]
       || keys.filter(function (k) { return k.indexOf("tqc") === 0 || k.indexOf("td3") === 0; })[0]

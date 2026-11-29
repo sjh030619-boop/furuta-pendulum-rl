@@ -20,6 +20,8 @@ Motor, Pendulum, speed_torque_limit, brake_limit, torque_to_iq, graceful_stop �
 - 연결 보정(G, 앱에서 확인 단추를 눌렀을 때만): 영점 네 자리, 팔 마찰·관성 펄스, 진자 자유진동 주기.
 - 실행 중 멈춤 조건: 팔 1100 dps, 진자 25 rad/s (run_policy 와 같음), 진자가 1.5 s 에 두 바퀴 넘게 돎(계속 회전),
   모터 응답 없음 0.1 s, 앱의 살아 있음 신호(A) 2 s 끊김, 정지 명령(X), 모터 온도 65°C 이상(시작 전).
+  받침 IMU(I2C 0x68)가 시작 때보다 2° 넘게 0.1 s 이상 달라짐 = 받침이 기울거나 밀리거나 들림 (baseimu.py, 2026-11-28).
+  IMU 가 없거나 가짜 장치이면 이 감시 없이 진행합니다.
 - 끝날 때는 언제나 graceful_stop: iq 0 -> 0x81 -> 0x78 -> (속도 확인 뒤) 0x80.
 - 수평 측정·보정 중 멈춤 조건: 팔 600 dps, 모터 응답 3번 연속 없음, 앱 신호 끊김, 정지 명령, 진자가 12 s 안에 안 멈춤.
 - 0xB3 은 쓰지 않습니다.
@@ -42,7 +44,7 @@ import json
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 NAME = "furuta-rev11"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 HZ = 50
 TAU = 2.52
 IQ_MAX = 120
@@ -67,6 +69,7 @@ LEVEL_SETTLE_MIN = 1.0
 LEVEL_SETTLE_MAX = 12.0
 LEVEL_RESID_MAX = 4.0
 TILT_MAX_DEG = 5.0
+IMU_STOP_DEG = 2.0
 LEVEL_ARM_DPS = 600
 CAL_IQ_MAX = 100
 SWING_S = 10.0
@@ -311,6 +314,7 @@ class Server:
         self.miss = 0
         self.level_fit = None
         self.cal = self.load_cal()
+        self.imu_max = None
 
     def send(self, line):
         self.link.send(line)
@@ -730,6 +734,20 @@ class Server:
             except Exception as e:
                 print("I2C 닫기 실패:", e)
 
+    def open_imu(self, pend):
+        """받침 IMU 감시(baseimu.py). 시작 때의 가속도를 기준으로 잡습니다. 가짜 장치이거나 IMU 가 없으면 None."""
+        if self.fake:
+            return None
+        try:
+            import baseimu
+            imu = baseimu.BaseImu(pend.bus, stop_deg=IMU_STOP_DEG, dt=self.rp.CONFIG["dt"])
+            b0 = imu.baseline()
+            print("받침 IMU 감시: %s, 기준 %s, %.1f° 넘게 0.1 s 달라지면 정지" % (imu.name, b0["a0"], IMU_STOP_DEG), flush=True)
+            return imu
+        except Exception as e:
+            print("받침 IMU 감시 없음:", e, flush=True)
+            return None
+
     def run(self, seconds, note):
         rp, session, canguard = self.rp, self.session, self.canguard
         if self.actor is None:
@@ -743,13 +761,14 @@ class Server:
         rows = []
         reason, detail, steps = "error", "", 0
         self.level_fit = None
-        motor = pend = None
+        motor = pend = imu = None
         moved = False
         late = 0
         self.last_alive = time.time()
         try:
             self.msg("check")
             pend = rp.Pendulum(cfg)
+            imu = self.open_imu(pend)
             motor = rp.Motor(cfg)
             pre = session.preflight(motor.bus, pend.bus, "kit_server R") or {}
             self.msg("still")
@@ -830,6 +849,10 @@ class Server:
                     new["a92"] = a92 if a92 is not None else state.get("a92")
                     state = new
                     last_ok = time.time()
+                if imu is not None:
+                    rows[-1].append(round(imu.update(), 3))
+                    if imu.tripped:
+                        raise Stop("base", "imu read error" if imu.err >= imu.max_err else "imu change %.2f deg > %.1f" % (imu.dev, IMU_STOP_DEG))
                 steps += 1
                 self.send("T %d %d %d %d %d %d %d" % (
                     round((now - t0) * 1000), round(math.degrees(theta) * 1000), round(math.degrees(alpha) * 1000),
@@ -854,6 +877,10 @@ class Server:
                     print("마지막 0x92 각도 저장:", session.record_end_angle(motor.bus))
                 except Exception as e:
                     print("마지막 각도 저장 실패:", e)
+            self.imu_max = None
+            if imu is not None:
+                imu.close()
+                self.imu_max = round(imu.max_dev, 3)
             self.close(motor, pend)
         detail = str(detail).replace("\n", " ")[:300]
         self.last_end = reason
@@ -870,7 +897,7 @@ class Server:
                 w = csv.writer(fh)
                 w.writerow(["t", "theta", "theta_dot", "alpha", "alpha_dot", "u", "iq", "angle_deg", "a92_deg",
                             "speed_dps", "pend_raw", "pend_zero_raw", "iq_reply_prev", "temp_C", "tau_cmd",
-                            "tau_unlim", "brake_w", "brake_limited", "st1_hex"])
+                            "tau_unlim", "brake_w", "brake_limited", "st1_hex"] + (["imu_dev_deg"] if rows and len(rows[0]) > 19 else []))
                 w.writerows(rows)
             lv = self.level_fit or {}
             with open(base + ".txt", "w", encoding="utf-8") as fh:
@@ -879,6 +906,7 @@ class Server:
                 fh.write("level C %s A %s phi_deg %s tilt_deg %s resid %s seconds %s stops %s\n" % (
                     lv.get("C"), lv.get("A"), lv.get("phi_deg"), lv.get("tilt_deg"), lv.get("resid"), lv.get("seconds"),
                     lv.get("stops")))
+                fh.write("imu_max_dev_deg %s\n" % self.imu_max)
             if self.raw is not None and self.actor is not None and crc == self.crc:
                 a = self.actor
                 if len(a.layers) == 3 and a.act == "relu" and a.squash:
