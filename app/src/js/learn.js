@@ -45,6 +45,25 @@
     };
   }
 
+  function rewardError(issue, message) {
+    var detail = issue || { level: "error", code: "reward-overflow", id: null, message: message };
+    var err = new Error(detail.message || message || "점수 계산을 끝내지 못했습니다. 점수 규칙을 확인해 주세요.");
+    err.name = "RewardEvaluationError";
+    err.code = detail.code || "reward-evaluation";
+    err.issue = detail;
+    err.blockIssue = detail;
+    err.blockId = detail.id === undefined ? null : detail.id;
+    return err;
+  }
+  function checkedReward(rule, phi, ald, thd, u, th) {
+    var value = rule.fn(phi, ald, thd, u, th);
+    if (rule.lastError) throw rewardError(rule.lastError);
+    if (!Number.isFinite(value)) {
+      throw rewardError(null, "점수가 계산 가능한 숫자 범위를 벗어났습니다. 곱셈·제곱의 크기와 나눗셈의 분모를 확인해 주세요.");
+    }
+    return value;
+  }
+
   /* 한 정책을 고정된 시작 자세들에서 돌려 평균 점수를 냅니다. sims[i] 가 i 번째 시작 자세의 조건입니다. */
   function score(sims, mlp, rule, steps) {
     var total = 0, obs = new Float64Array(PS.OBS_N);
@@ -55,9 +74,16 @@
         sim.obs(obs);
         var u = mlp.forward(obs);
         sim.step(u);
-        total += rule.fn(sim.phi(), sim.ald, sim.thd, u, sim.th);
+        total += checkedReward(rule, sim.phi(), sim.ald, sim.thd, u, sim.th);
+        if (!Number.isFinite(total)) {
+          throw rewardError(null, "순간 점수를 누적한 값이 너무 커서 학습을 멈췄습니다. 점수의 곱셈 배율이나 제곱을 줄여 주세요.");
+        }
         if (sim.dead) {
-          total += (steps - i - 1) * rule.fn(Math.PI, 0, 0, 0, sim.th);
+          var remaining = steps - i - 1;
+          if (remaining > 0) total += remaining * checkedReward(rule, Math.PI, 0, 0, 0, sim.th);
+          if (!Number.isFinite(total)) {
+            throw rewardError(null, "종료 뒤 남은 시간의 점수를 합산할 수 없습니다. 점수의 크기와 매달린 상태에서의 규칙을 확인해 주세요.");
+          }
           break;
         }
       }
@@ -171,32 +197,73 @@
   /* 화면 주사율(requestAnimationFrame)에 묶지 않습니다. 창이 가려져 있으면 그쪽은 멈추거나 아주 느려지기 때문입니다.
    * MessageChannel 로 한 세대마다 양보하면 화면도 멈추지 않고, 가려진 창에서도 같은 속도로 배웁니다. */
   function yielder(fn) {
-    if (typeof MessageChannel === "undefined") return function () { setTimeout(fn, 0); };
+    var active = true, timer = null;
+    if (typeof MessageChannel === "undefined") {
+      var later = function () { if (active) timer = setTimeout(function () { timer = null; if (active) fn(); }, 0); };
+      later.close = function () { active = false; if (timer !== null) clearTimeout(timer); };
+      return later;
+    }
     var ch = new MessageChannel();
-    ch.port1.onmessage = fn;
-    return function () { ch.port2.postMessage(0); };
+    ch.port1.onmessage = function () { if (active) fn(); };
+    var next = function () { if (active) ch.port2.postMessage(0); };
+    next.close = function () { active = false; ch.port1.onmessage = null; ch.port1.close(); ch.port2.close(); };
+    return next;
   }
 
   /* onProgress(p, history, trainer, phase): phase 는 "learn"(세대 진행) 또는 "gate"(안전 시험 중).
-   * onDone(result, trainer): result = { mlp, fallback: null | "gate" | "noimprove", gate, picked, score } */
-  function run(C, base, rule, opt, onProgress, onDone) {
-    var tr = new Trainer(C, base, rule, opt), list = null, at = 0;
+   * onDone(result, trainer): result = { mlp, fallback: null | "gate" | "noimprove", gate, picked, score }
+   * onError(error, trainer): optional. Reward errors expose error.issue {code, id, message}.
+   * Constructor failures are delivered asynchronously, after the stopped handle has been returned. */
+  function run(C, base, rule, opt, onProgress, onDone, onError) {
+    var tr, list = null, at = 0, settled = false;
+    function deliverError(error) {
+      if (onError) onError(error, tr);
+      else setTimeout(function () { throw error; }, 0);
+    }
+    try {
+      tr = new Trainer(C, base, rule, opt);
+    } catch (error) {
+      tr = { stopped: true, done: false, error: error, history: [], gen: 0, gens: (opt && opt.gens) || 24 };
+      setTimeout(function () { deliverError(error); }, 0);
+      return tr;
+    }
+    function fail(error) {
+      if (settled) return;
+      settled = true;
+      tr.stopped = true;
+      tr.error = error;
+      next.close();
+      deliverError(error);
+    }
     var next = yielder(function () {
-      if (tr.stopped) return;
-      if (!tr.done) {
-        tr.generation();
-        if (onProgress) onProgress(tr.gen / tr.gens, tr.history, tr, "learn");
-        next();
+      if (tr.stopped || settled) { next.close(); return; }
+      var finished = false, result;
+      try {
+        if (!tr.done) {
+          tr.generation();
+          if (onProgress) onProgress(tr.gen / tr.gens, tr.history, tr, "learn");
+        } else {
+          if (!list) list = tr.candidates();
+          if (at < list.length) {
+            tr.judge(list[at++]);
+            if (onProgress) onProgress(1, tr.history, tr, "gate");
+          } else {
+            result = tr.choose(list);
+            finished = true;
+          }
+        }
+      } catch (error) {
+        fail(error);
         return;
       }
-      if (!list) list = tr.candidates();
-      if (at < list.length) {
-        tr.judge(list[at++]);
-        if (onProgress) onProgress(1, tr.history, tr, "gate");
-        next();
+      if (finished) {
+        settled = true;
+        next.close();
+        if (onDone) onDone(result, tr);
         return;
       }
-      if (onDone) onDone(tr.choose(list), tr);
+      if (tr.stopped) next.close();
+      else next();
     });
     next();
     return tr;

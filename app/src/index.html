@@ -6,7 +6,8 @@
 <title>Pendulum Studio</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/nanum-gothic@5/700.css">
-<link rel="stylesheet" href="css/app.css?v=20261125q">
+<link rel="stylesheet" href="css/app.css?v=20261128inquiry2">
+<link rel="stylesheet" href="css/imu-level.css?v=20261128imu1">
 </head>
 <body>
 
@@ -20,14 +21,15 @@
     </svg>
     Pendulum Studio
   </div>
-  <input class="mb-title" id="projName" value="회전 도립 진자 수업" aria-label="작품 이름">
+  <input class="mb-title" id="projName" value="회전 도립 진자 수업" aria-label="작품 이름" maxlength="200">
   <button class="mb-item" id="mNew">새로 만들기</button>
-  <button class="mb-item" id="mOpen">불러오기</button>
-  <button class="mb-item" id="mSave">저장하기</button>
+  <button class="mb-item" id="mOpen" title=".pendulum 수업 또는 이전 .json 작품 불러오기">불러오기</button>
+  <button class="mb-item" id="mSave" title="수업 저장 (.pendulum): 규칙·정책·활동 0·제어 실험·미션 기록">저장하기</button>
   <button class="mb-item ico" id="mUndo" title="되돌리기 (Ctrl+Z)" aria-label="되돌리기"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M7.5 4.5l-4 4 4 4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 8.5h7a4.5 4.5 0 0 1 0 9H8.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
   <button class="mb-item ico" id="mRedo" title="다시 실행 (Ctrl+Y)" aria-label="다시 실행"><svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M12.5 4.5l4 4-4 4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 8.5H9a4.5 4.5 0 0 0 0 9h2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
-  <button class="mb-item" id="mHelp">도움말</button>
-  <input type="file" id="fileIn" accept=".json,application/json" hidden>
+  <button class="mb-item" id="mHelp" aria-haspopup="dialog" aria-controls="helpDialog">도움말</button>
+  <button class="mb-item" id="mControl">제어 실험실</button>
+  <input type="file" id="fileIn" accept=".pendulum,.json" hidden>
   <div class="mb-spacer"></div>
   <div class="mb-mode" id="modeSeg" role="group" aria-label="만드는 방법">
     <button data-m="guide" aria-pressed="true">따라 하기</button>
@@ -35,10 +37,12 @@
   </div>
   <button class="mb-conn" id="mConn"><span class="dot"></span><span id="connName">키트 연결하기</span></button>
 </header>
+<p class="project-notice" id="projectNotice" role="status" aria-live="polite" hidden></p>
 
 <!-- ───────── 활동 순서 (학습지와 짝) ───────── -->
 <nav class="guide" aria-label="활동 순서">
   <span class="gl0">활동 순서</span>
+  <button class="gstep" data-step="0"><i>0</i>배경지식</button>
   <button class="gstep" data-step="1"><i>1</i>살펴보기</button>
   <button class="gstep" data-step="2"><i>2</i>점수 규칙 만들기</button>
   <button class="gstep" data-step="3"><i>3</i>가르치고 시험하기</button>
@@ -46,6 +50,9 @@
   <label class="chk" id="wroteBox"><input type="checkbox" id="wrote">학습지에 예상을 적었어요</label>
 </nav>
 
+<section id="primerPanel" class="primer-panel" aria-label="활동 0 배경지식" hidden>
+  <iframe id="primerFrame" title="배경지식과 강화학습 체험" sandbox="allow-scripts allow-same-origin"></iframe>
+</section>
 <div class="body">
   <!-- ───────── 왼쪽: 실행 화면 · 시작하기 · 보조 창 ───────── -->
   <section class="leftcol">
@@ -108,6 +115,7 @@
       <button data-tab="blocks" aria-pressed="false">블록</button>
       <button data-tab="graphs" aria-pressed="false">그래프</button>
       <button data-tab="examples" aria-pressed="false">예시 규칙</button>
+      <button data-tab="inquiry" aria-pressed="false">탐구 실험</button>
       <span class="modelnote" id="modelNote"></span>
     </div>
     <div class="work">
@@ -212,10 +220,66 @@
       <div class="mainpane" data-pane="examples">
         <div class="examples" id="examples"></div>
       </div>
+      <div class="mainpane" data-pane="inquiry"><div id="inquiry" class="inquiry"></div></div>
     </div>
   </section>
 </div>
 
+<dialog id="controlDialog" class="control-dialog" aria-label="PID LQR LMPC 제어 실험실"><iframe id="controlFrame" title="제어 실험실" src="about:blank"></iframe></dialog>
+<dialog id="helpDialog" class="help-dialog" aria-labelledby="helpTitle" aria-describedby="helpSummary">
+  <header class="help-header"><h2 id="helpTitle">Pendulum Studio 도움말</h2><button type="button" data-help-close aria-label="도움말 닫기">닫기 <span aria-hidden="true">×</span></button></header>
+  <p id="helpSummary" class="help-summary">궁금한 주제를 골라 사용 방법을 확인하세요. 도움말을 닫으면 보고 있던 화면으로 돌아갑니다.</p>
+  <div class="help-tabs" role="tablist" aria-label="도움말 주제">
+    <button type="button" id="helpStartTab" role="tab" data-help-tab="start" aria-controls="helpStartPanel" aria-selected="true" tabindex="0">사용 순서</button>
+    <button type="button" id="helpBlocksTab" role="tab" data-help-tab="blocks" aria-controls="helpBlocksPanel" aria-selected="false" tabindex="-1">블록 편집</button>
+    <button type="button" id="helpFilesTab" role="tab" data-help-tab="files" aria-controls="helpFilesPanel" aria-selected="false" tabindex="-1">저장·불러오기</button>
+    <button type="button" id="helpExploreTab" role="tab" data-help-tab="explore" aria-controls="helpExplorePanel" aria-selected="false" tabindex="-1">다른 실험</button>
+  </div>
+  <div class="help-body">
+    <section id="helpStartPanel" class="help-panel" role="tabpanel" aria-labelledby="helpStartTab" data-help-panel="start" tabindex="0">
+      <div class="help-intro"><span class="pill agent">처음이라면</span><h3>예상하고, 한 가지를 바꾸고, 결과를 비교해요.</h3><p>상단의 ‘활동 순서’를 따라가면 됩니다. 오른쪽 탭은 지금 활동에 필요한 도구를 여는 곳이에요.</p></div>
+      <ol class="help-steps">
+        <li><span class="help-step">0</span><div><h3>배경지식</h3><p>인공지능이 배우는 방법과 강화학습의 말을 알아봅니다. 길찾기·밴딧 예제로 경험과 보상을 연결하고, 수학적 모델링으로 움직임을 설명해 보세요.</p></div></li>
+        <li><span class="help-step">1</span><div><h3>살펴보기</h3><p>진자와 센서를 살펴보고 미리 배운 에이전트가 어떻게 움직이는지 관찰합니다. 상태·행동·보상·가치가 무엇을 뜻하는지 연결해 보세요.</p></div></li>
+        <li><span class="help-step">2</span><div><h3>점수 규칙 만들기</h3><p>무엇을 잘한 행동으로 볼지 정합니다. ‘따라 하기’에서 시작하거나 ‘자유롭게 만들기’에서 점수 블록을 조립하세요. 결과가 어떻게 달라질지 먼저 적어 봅니다.</p></div></li>
+        <li><span class="help-step">3</span><div><h3>가르치고 시험하기</h3><p>도움말을 닫고 ‘시작하기’를 누르면 현재 규칙과 조건에 맞춰 학습·시험합니다. 결과 기록을 눌러 비교 대상을 고르고, 그래프에서 움직임과 힘의 차이를 확인하세요.</p></div></li>
+      </ol>
+      <div class="help-callout"><b>같은 조건에서 비교하면 이유를 찾기 쉬워요.</b><p>한 번에 한 가지 점수 규칙만 바꾸고, 바꾸기 전 예상과 실제 결과를 함께 적어 보세요.</p></div>
+    </section>
+    <section id="helpBlocksPanel" class="help-panel" role="tabpanel" aria-labelledby="helpBlocksTab" data-help-panel="blocks" tabindex="0" hidden>
+      <div class="help-intro"><span class="pill reward">점수 규칙</span><h3>블록은 ‘어떤 행동에 점수를 줄지’ 표현하는 도구예요.</h3><p>오른쪽 ‘블록’ 탭에서 조립하고, ‘예시 규칙’ 탭에서 출발점을 찾아보세요.</p></div>
+      <div class="help-card-grid">
+        <section class="help-card"><h3>블록을 가져와 연결하기</h3><p>검색이나 범주에서 블록을 찾아 끌어옵니다. 드래그가 어렵다면 넣을 숫자·조건 칸 또는 ‘이 안쪽에 추가’를 선택한 뒤 꾸러미의 ‘추가’를 누르세요. ‘점수 끝 선택’과 ‘시작 끝 선택’도 사용할 수 있습니다.</p></section>
+        <section class="help-card"><h3>뜻이 궁금한 블록 누르기</h3><p>블록을 누르면 왼쪽 아래 ‘블록 도움말’에 설명이 나옵니다. 블록 이름과 설명을 읽고 어떤 상태에 점수를 주는지 확인하세요.</p></section>
+        <section class="help-card"><h3>지우거나 되돌리기</h3><p>휴지통에 끌면 이동 중인 묶음이 삭제됩니다. ‘선택 삭제’는 선택한 블록과 그 안쪽만 지웁니다. 칸을 교체하면 기존 블록은 조립소 아래에 보관합니다. ‘되돌리기’로 복구하고, 이동 중 <kbd>Esc</kbd>로 취소하세요.</p><p class="help-shortcuts"><kbd>Ctrl</kbd> + <kbd>Z</kbd> 되돌리기 · <kbd>Ctrl</kbd> + <kbd>Y</kbd> 다시 실행 · 블록 선택 후 <kbd>Ctrl</kbd> + <kbd>D</kbd> 복사</p></section>
+        <section class="help-card"><h3>예시에서 시작하기</h3><p>‘예시 규칙’에서 설명을 읽고 ‘이 규칙 불러오기’를 선택합니다. 불러온 규칙을 그대로 관찰한 뒤 한 가지 값만 바꿔 비교해 보세요.</p></section>
+      </div>
+      <section class="help-card"><h3>문제 표시 읽기</h3><p>빈 조건, 잘못된 숫자, 0으로 나누기, 지원하지 않는 시작 순서는 ‘수정 필요’로 알려 줍니다. 목록을 누르면 문제 블록으로 이동합니다. 입력을 끝내려면 Enter, 취소하려면 Esc를 누르세요. ‘참고’는 보상 의도나 단위를 생각해 보라는 안내이며 학습 성공을 보장하는 판정은 아닙니다.</p><p>시작 묶음은 조건 → 학습 → 시험 순서로 만듭니다. 같은 규칙으로 이미 배운 정책은 다시 사용합니다. 따로 놓인 블록은 실행되지 않으며, 미완성 규칙도 숫자 입력을 마치면 수업 파일로 저장할 수 있습니다.</p></section>
+      <div class="help-callout"><b>규칙을 바꾸면 배우는 목표도 달라져요.</b><p>새 규칙과 이전 실험의 결과를 구분해 보관하려면 작품 이름을 바꾸어 수업 파일로 저장하세요.</p></div>
+    </section>
+    <section id="helpFilesPanel" class="help-panel" role="tabpanel" aria-labelledby="helpFilesTab" data-help-panel="files" tabindex="0" hidden>
+      <div class="help-intro"><span class="help-file-type">.pendulum</span><h3>수업을 이어 할 때 사용하는 파일이에요.</h3><p>상단에서 작품 이름을 정하고 ‘저장하기’를 누릅니다. 다음 시간에는 ‘불러오기’로 저장한 수업을 엽니다.</p></div>
+      <section class="help-card"><h3>한 파일에 담기는 내용</h3><dl class="help-file-list">
+        <dt>규칙과 조건</dt><dd>작품 이름, 점수·실행 블록과 배치, 따라 하기 조건, 만드는 방법</dd>
+        <dt>학습된 정책</dt><dd>현재 점수 규칙과 학습 조건에 맞는 정책이 있을 때 그 정책과 학습 시간</dd>
+        <dt>실험 결과</dt><dd>최대 100회 시험과 그래프·시험 조건, 활동 0과 제어 실험실 기록, 미션 노트</dd>
+        <dt>활동 진행</dt><dd>활동 번호, 보고 있던 탭, 진행 상태와 예상 작성 여부</dd>
+      </dl></section>
+      <div class="help-card-grid">
+        <section class="help-card"><h3>파일을 불러오면</h3><p>규칙·정책·기록을 복원합니다. 자동으로 실행하지 않으며 시뮬레이션에서 이어갑니다. 저장된 정책도 시뮬레이션에서 다시 확인합니다.</p><p>이전에 저장한 <code>.json</code> 작품도 열 수 있습니다. 다음 저장부터 <code>.pendulum</code>을 사용하세요.</p></section>
+        <section class="help-card"><h3>수업 전체를 함께 저장해요</h3><p>활동 0의 Q표·에피소드·밴딧, 제어 실험실의 설정·기록·노트, 탐구 미션의 예상·관찰·설명을 함께 담습니다.</p><p>이 PC에는 자동 저장도 합니다. 다시 열 때 ‘수업 복구’를 누르세요. 파일로 제출하거나 다른 PC에서 이어 하려면 상단 저장하기를 사용하세요.</p></section>
+      </div>
+      <div class="help-callout"><b>‘새로 만들기’ 전에는 저장해 두세요.</b><p>새 수업을 만들면 현재 블록·정책·실험 기록이 초기화됩니다. 작품 이름에 바꾼 조건을 적어 두면 파일을 구분하기 쉬워요.</p></div>
+    </section>
+    <section id="helpExplorePanel" class="help-panel" role="tabpanel" aria-labelledby="helpExploreTab" data-help-panel="explore" tabindex="0" hidden>
+      <div class="help-intro"><span class="pill env">다른 실험</span><h3>작은 예제로 익히고, 같은 진자에서 방법을 비교해요.</h3><p>각 화면은 상단의 활동 버튼과 메뉴로 다시 열 수 있습니다.</p></div>
+      <section class="help-card"><div class="help-card-title"><span class="help-step">0</span><h3>활동 0 · 배경지식</h3></div><p>지도학습·비지도학습·강화학습의 차이를 알아보고, 길찾기와 밴딧에서 직접 조건을 바꾸어 봅니다. ‘진자로 연결’ 다음 ‘수학적 모델링’에서는 실제 움직임을 식과 모델로 표현하는 과정을 살펴봅니다.</p><p class="help-location">여는 곳: 상단 활동 순서 → 0 배경지식</p><p>실행 중이거나 키트가 연결된 동안에는 배경지식을 열 수 없습니다. 실험을 마치고 키트 연결을 끊은 뒤 이용하세요.</p></section>
+      <section class="help-card"><div class="help-card-title"><span class="pill agent">PID · LQR · LMPC</span><h3>제어 실험실</h3></div><p>같은 진자에 대해 사람이 정한 제어 규칙을 비교하는 PC 시뮬레이션입니다. PID는 지금·누적·변화에 반응하고, LQR은 오차와 힘의 비용을 절충하며, LMPC는 미래를 예측해 매번 다시 계획합니다.</p><p class="help-location">여는 곳: 상단 메뉴 → 제어 실험실</p><p>살펴보기 → 설정 → 그래프 → 실험 노트 순서로 진행합니다. ‘강화학습으로 돌아가기’를 누르면 본 화면으로 돌아옵니다.</p></section>
+      <div class="help-callout"><b>배우는 방법과 제어 규칙을 연결해 보세요.</b><p>강화학습은 경험과 보상으로 정책을 배웁니다. 제어 실험실에서는 게인이나 비용 기준을 바꾸어 움직임을 비교합니다.</p></div>
+    </section>
+  </div>
+  <footer class="help-footer"><p><kbd>Tab</kbd>으로 이동 · <kbd>←</kbd> <kbd>→</kbd>로 주제 선택 · <kbd>Esc</kbd>로 닫기</p><button type="button" class="big" data-help-close>도움말 닫기</button></footer>
+</dialog>
 <div class="safe">
   <span>팔이 너무 빨리 돌면 모터가 자동으로 멈춥니다. 이 안전 동작은 끌 수 없습니다.</span>
   <span class="alert" id="alertLine"></span>
@@ -241,11 +305,18 @@
 </div>
 
 <div class="modal-back" id="devModal">
-  <div class="modal" role="dialog" aria-label="키트 연결하기">
+  <div class="modal device-modal" role="dialog" aria-modal="true" aria-label="키트 연결하기">
     <header>키트 연결하기<button id="devClose" aria-label="닫기">×</button></header>
+    <div class="device-intro"><span class="pill">USB 연결</span><h2>배운 정책을 진자 키트로</h2><p>정책을 Pi에 보내면 Pi 안에서 실행하고, 움직임과 결과를 이 화면으로 받습니다.</p></div>
+    <ol class="device-steps"><li><b>1 · 연결</b><span>아래에서 Pi의 포트를 선택</span></li><li><b>2 · 수평과 준비</b><span>받침 수평 조정 → 키트 점검</span></li><li><b>3 · 직접 시작</b><span>시뮬레이션 확인 → 실제 키트 시작</span></li></ol>
+    <p id="devConnected" class="device-connected" role="status" hidden></p>
+    <div id="devLevelPanel" hidden></div>
     <div class="grid" id="devGrid"></div>
+    <details class="device-help"><summary>포트가 보이지 않거나 연결이 안 되나요?</summary><ul><li>Pi에서 키트 대기 프로그램이 실행 중이어야 합니다. COM 포트가 있다고 Pi 연결이 확인된 것은 아닙니다.</li><li>Pi 5의 USB-C 직결은 USB 직렬 장치 모드 설정과 PC 포트의 전원 출력 확인이 필요합니다. 일반 USB-A 단자끼리 케이블로 잇는 방식은 지원하지 않습니다.</li><li>같은 케이블로 Pi 전원도 공급한다면 케이블을 빼지 말고 ‘정지하기’를 먼저 누르세요. Pi 전원이 끊기면 앱의 정지 명령도 전달되지 않습니다.</li><li>USB-시리얼 어댑터를 쓰면 Pi의 UART 또는 Pi 쪽 어댑터와 배선을 확인하세요. 충전 전용 케이블과 Bluetooth 포트는 구분해야 합니다.</li><li>115200 bps · 규약 v2. 다른 직렬 터미널을 닫고 ‘다시 찾기’를 누르세요.</li></ul></details>
+    <p class="device-action-note">연결 후 IMU 각도 확인은 모터를 움직이지 않습니다. ‘키트 맞추기’와 ‘실제 키트 → 시작하기’를 누르면 팔이 움직이며, 정책 실행 전에도 기존 수평·영점 측정을 위해 회전합니다.</p>
     <footer>
-      <span class="note" id="devNote"></span>
+      <span class="note" id="devNote" role="status" aria-live="polite"></span>
+      <button class="big alt" id="devDisconnect" hidden>연결 끊기</button>
       <button class="big alt" id="devRefresh">다시 찾기</button>
       <button class="big" id="devConnect" disabled>연결</button>
     </footer>
@@ -301,15 +372,21 @@
 <script src="assets/model.js?v=20261125q"></script>
 <script src="assets/policies.js?v=20261125q"></script>
 <script src="js/physics.js?v=20261125q"></script>
-<script src="js/blockdefs.js?v=20261125q"></script>
-<script src="js/reward.js?v=20261125q"></script>
+<script src="js/control-core.js?v=20261126control1"></script>
+<script src="js/blockdefs.js?v=20261128expressions1"></script>
+<script src="js/block-checks.js?v=20261128expressions1"></script>
+<script src="js/reward.js?v=20261128inquiry2"></script>
 <script src="js/policy.js?v=20261125q"></script>
-<script src="js/learn.js?v=20261125q"></script>
-<script src="js/device.js?v=20261125q"></script>
+<script src="js/learn.js?v=20261126blocks2"></script>
+<script src="js/device.js?v=20261128sampling1"></script>
+<script src="js/imu-level.js?v=20261128imu1"></script>
 <script src="js/charts.js?v=20261125q"></script>
 <script src="js/stage.js?v=20261125q"></script>
-<script src="js/examples.js?v=20261125q"></script>
-<script src="js/blocks.js?v=20261125q"></script>
-<script src="js/app.js?v=20261125q"></script>
+<script src="js/examples.js?v=20261128expressions1"></script>
+<script src="js/classroom-core.js?v=20261128inquiry2"></script>
+<script src="js/project.js?v=20261128inquiry2"></script>
+<script src="js/classroom-ui.js?v=20261128inquiry2"></script>
+<script src="js/blocks.js?v=20261128expressions1"></script>
+<script src="js/app.js?v=20261128inquiry2"></script>
 </body>
 </html>

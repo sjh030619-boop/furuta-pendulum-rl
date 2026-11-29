@@ -1,11 +1,12 @@
 {
   "name": "pendulum-studio",
-  "version": "0.2.0",
-  "description": "교육용 회전 도립 진자 키트 강화학습 앱",
+  "version": "0.3.0-classroom.3",
+  "description": "강화학습과 PID·LQR·LMPC를 비교하는 회전 도립 진자 학습 앱",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder"
+    "dist": "electron-builder",
+    "test": "node --test tests/control-core.test.cjs tests/imu-device.test.cjs tests/blocks-expressions.test.cjs tests/episode-sampling.test.cjs"
   },
   "author": "Pendulum Studio",
   "license": "MIT",
@@ -17,8 +18,8 @@
     "serialport": "12.0.0"
   },
   "build": {
-    "appId": "cc.pendulumstudio.app",
-    "productName": "Pendulum Studio",
+    "appId": "cc.pendulumstudio.classroom",
+    "productName": "Pendulum Studio Classroom",
     "files": [
       "main.js",
       "preload.js",
@@ -34,8 +35,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Pendulum Studio",
-      "artifactName": "PendulumStudio-Setup-${version}.${ext}",
+      "shortcutName": "Pendulum Studio Classroom",
+      "artifactName": "PendulumStudio-Classroom-Setup-${version}.${ext}",
       "deleteAppDataOnUninstall": true
     },
     "mac": {

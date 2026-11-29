@@ -2,6 +2,10 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("studio", {
+  project: {
+    save: ({ name, text }) => ipcRenderer.invoke("project:save", { name, text }),
+    open: () => ipcRenderer.invoke("project:open")
+  },
   serial: {
     available: () => ipcRenderer.invoke("serial:available"),
     list: () => ipcRenderer.invoke("serial:list"),

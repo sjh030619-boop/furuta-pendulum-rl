@@ -7,6 +7,9 @@
 | 파일 | 내용 |
 |---|---|
 | `kit_server.py` | 대기 프로그램. Pi 에서 계속 떠 있다가 앱의 명령을 받음 |
+| `mpu9250.py` | 연결 직후 모터를 움직이지 않고 베이스의 앞뒤·좌우·전체 기울기를 읽는 수평계 |
+| `IMU_SETUP.md` | MPU-9250 베이스 장착, I2C 배선 공유, 축 방향, Pi 설정과 실물 확인 항목 |
+| `classical_control.py` | 모델 기반 에너지 스윙업 및 PID·LQR·LMPC 수치 계산. 자체적으로 장치를 열지 않음 |
 | `kit_cal.py` | 키트 맞추기 계산 (영점 식, 팔 관성·마찰, 진자 주기). 기록만 받아 계산하고 모터는 안 씀 |
 | `kit_fake.py` | 가짜 키트. 모터·센서를 계산으로 흉내 (`--fake`). can0, I2C 를 쓰지 않음. 받침 기울기도 흉내 냄 |
 | `test_replay.py` | 실기 기록을 다시 넣어 토크 경로·회전 감지가 실기와 같은지 확인 |
@@ -14,8 +17,14 @@
 | `test_serial_pty.py` | 직렬 포트 경로와 제어 주기 시험 (Pi·리눅스) |
 | `kit_client.py` | 앱 없이 명령줄로 점검·올리기·실행 (실기 첫 확인용) |
 | `kit-server.service` | 부팅 때 자동으로 띄우는 systemd 예시 (아직 설치하지 않음) |
+| `setup_usb_serial.py` | Pi 5 USB-C 직렬 장치 설정 조회·적용. 기본은 조회이며 적용해도 재부팅·서비스 즉시 시작은 하지 않음 |
+| `USB_SETUP.md` | 현재 선택한 USB-C 데이터·전원 직결의 설치 순서와 미확인 항목 |
 
 ## 모터 구동부는 조원 코드 그대로
+
+2026-11-28 추가: MPU-9250 수평 안내(`imu1`)를 연결했습니다. 첫 연결부터 베이스 기울기를 계속 표시하며, 기본 1° 이내는 조정 목표입니다. 기존 팔 회전 영점/기울기 측정 및 모터 제한은 유지됩니다. 배선과 실행 옵션은 [IMU_SETUP.md](IMU_SETUP.md)를 참고하세요. 모의 센서·통신 검증과 실제 센서 배선/정확도 확인은 구분합니다.
+
+2026-11-26 추가: 제어실험실에서 **자동 스윙업 → PID·LQR·LMPC** 실행 경로를 연결했습니다. 아래의 11월 25일 시험 표는 강화학습 경로의 과거 기록입니다. 새 제어기와 자동 스윙업은 아직 실행 검증하지 않았습니다. 사용 순서·전환 조건·기록 형식은 [CLASSICAL_CONTROL.md](CLASSICAL_CONTROL.md)를 참고하세요.
 
 `kit_server.py` 는 `pi_host/run_policy.py`, `session.py`, `canguard.py` 를 **불러서** 씁니다(고치지 않음).
 `Motor`, `Pendulum`, `speed_torque_limit`, `brake_limit`, `torque_to_iq`, `graceful_stop`, `session.preflight` 가 그대로입니다.
@@ -30,7 +39,7 @@
 | | 언제 | 하는 일 | 걸리는 시간 |
 |---|---|---|---|
 | **수평 측정** | **실행할 때마다** (`R`) | 진자가 멈춘 뒤 팔을 120°씩 두 번 돌려 세 자리에서 진자 영점 RAW 를 잼 → 받침 기울기·방향 → 이번 실행의 영점 식 `C + A·cos(θ − φ)` 으로 정책에 들어가는 진자 각도를 고침 | 가짜 키트 6초. 실기는 자리마다 4.4초쯤 걸렸던 기록으로 보아 약 12초 (아직 실기에서 안 잼) |
-| **키트 맞추기** | **연결할 때, 앱에서 확인 단추를 누른 뒤에만** (`G`) | ① 영점 네 자리(90°씩) → 진자 자석 영점 C ② 마찰 펄스 6번(조원 `measure_friction` 그대로) → 팔 관성 J, 쿨롱 Fc±, 점성 b ③ 브레이크로 팔을 잠그고 진자 자유진동 10초 → 작은 진폭 주기 | 가짜 키트 30초, 실기 약 40초 예상 |
+| **키트 맞추기** | **연결 후 별도 ‘키트 맞추기’ 창에서 시작 단추를 누른 뒤에만** (`G`) | ① 영점 네 자리(90°씩) → 진자 자석 영점 C ② 마찰 펄스 6번(조원 `measure_friction` 그대로) → 팔 관성 J, 쿨롱 Fc±, 점성 b ③ 브레이크로 팔을 잠그고 진자 자유진동 10초 → 작은 진폭 주기 | 가짜 키트 30초, 실기 약 40초 예상 |
 
 - 수평 측정의 진자 영점 C 는 키트 맞추기 값(`<log-dir>/kit_cal_latest.json`)을 쓰고, 없으면 `session.py` 의 `ZERO_C` 를 씁니다.
 - 수평 측정에서 멈추는 경우: 받침이 5° 넘게 기울었음(`R END tilt`), 세 자리 값이 영점 식에 4카운트(0.35°) 넘게 안 맞음(`R END level`, 진자 자석이 밀렸거나 키트 맞추기 값이 다른 키트 것).
@@ -115,13 +124,15 @@ M2 는 큰 진폭(133°) 기록까지 함께 맞춘 값이라 작은 진폭 주�
 PowerShell 창 하나에서 가짜 키트를 띄웁니다(프로젝트 루트에서):
 
 ```powershell
-.venv\Scripts\python.exe app\kit\kit_server.py --fake --tcp 127.0.0.1:47800 --host-dir s2r\pi_mirror_20261124\pi_host
+.venv\Scripts\python.exe pendulum_studio\kit\kit_server.py --fake --tcp 127.0.0.1:47800 --host-dir teammate\rev11_s2r_calib\pi_host
 ```
 
 다른 창에서 앱을 엽니다(`app` 폴더에서):
 
 ```powershell
-$env:PS_KIT_TCP = "127.0.0.1:47800"; npm start
+$env:PS_KIT_TCP = "127.0.0.1:47800"
+cd pendulum_studio
+npm.cmd start
 ```
 
 앱의 `키트 연결하기` 목록에 `tcp://127.0.0.1:47800 (개발용 TCP 연결)` 이 나옵니다. `PS_KIT_TCP` 가 없으면 이 항목은 나오지 않습니다.
@@ -165,28 +176,22 @@ ssh -N -L 47800:127.0.0.1:47800 furuta-pi
 
 ## USB 로 잇는 방법
 
-앱은 COM 포트만 있으면 됩니다. Pi 쪽에서 그 COM 포트의 반대편을 무엇으로 만들지가 고를 것입니다.
-Pi 의 지금 설정(2026-11-25 읽어 봄): `dtparam=uart0=on` 켜져 있음, `/dev/ttyAMA0` 있음, 콘솔은 `serial0`(= `ttyAMA10`, 디버그 단자) 쪽, USB 장치 모드는 설정돼 있지 않음.
+**2026-11-26 선택: PC의 USB 데이터 케이블 하나 → Pi 5 USB-C, 같은 케이블로 Pi 전원 공급.** 설치 순서는 [USB_SETUP.md](USB_SETUP.md)를 따릅니다. 기존 시험 표는 11월 25일 기록이며, 이번 수정이나 USB-C 직결을 검증한 결과가 아닙니다.
 
-| 방법 | Pi 쪽 포트 | 필요한 것 | 지금 바로 되나 |
-|---|---|---|---|
-| **B1. USB-시리얼 어댑터 2개를 맞물림** (또는 USB 널모뎀 케이블) | `/dev/ttyUSB0` | 어댑터 2개: TX↔RX, RX↔TX, GND↔GND. 하나는 Pi 의 USB-A, 하나는 노트북 | 예. Pi 설정을 바꾸지 않음 |
-| **B2. USB-시리얼 어댑터 1개 → Pi GPIO 14/15** | `/dev/ttyAMA0` | 3.3 V 어댑터 1개, 점퍼선 3가닥 | CAN 보드가 GPIO 14/15 를 쓰지 않는지 확인 필요 |
-| **A. USB-C 케이블 하나** (Pi 를 USB 장치로) | `/dev/ttyGS0` (확인 필요) | Pi 전원을 GPIO 핀으로 따로 공급, `config.txt` 수정, 재부팅 | 아니오. 아래 참고 |
+- PC 포트의 출력과 케이블 전압 강하를 확인해야 합니다. 공식 문서의 Pi 5 부팅 전원 기준은 5V·3A급이며, 주변장치를 포함한 부하도 고려해야 합니다. USB-C라는 모양만으로 충분한 전원이 보장되지는 않습니다. 현재 PC 포트 사양은 미확인입니다.
+- Pi 5의 USB-C를 peripheral 모드로 설정하고 `g_serial`로 `/dev/ttyGS0`를 만듭니다. PC에서는 COM 포트를 열고 키트 응답을 확인합니다. `rpi-usb-gadget`의 USB Ethernet 설정과는 다른 방식입니다.
+- 연결은 `H/Q/L` 조회만 수행합니다. 보정 창은 자동으로 열지 않습니다. 사용자가 ‘키트 맞추기’나 ‘실제 키트 → 시작하기’를 눌러야 모터 구동 단계로 갑니다.
+- **이 전원 구성에서 USB 케이블을 빼면 Pi 전원도 끊깁니다.** Pi 소프트웨어의 2초 heartbeat 정지에 의존할 수 없습니다. 별도 전원으로 살아 있는 모터의 통신 두절 차단은 별도 확인이 필요하며, 케이블 분리를 정지 방법으로 사용하지 않습니다.
+- Pi 설치·USB 장치 생성·실물 통신은 아직 확인하지 않았습니다. PC의 COM4·COM5는 Bluetooth 포트였고, 기존 Pi 주소에 대한 SSH 조회는 인증 거절됐습니다.
 
-- **시제품은 B1 또는 B2**, 완성품은 **A** 를 권합니다. 어느 쪽이든 `kit_server.py --serial <포트>` 만 다릅니다.
-- 어댑터 칩이 CP2102·FT232 면 Windows 가 드라이버를 알아서 잡는 편이고, CH340 은 드라이버를 깔아야 할 수 있습니다.
-- **A 를 하려면**: 라즈베리파이 공식 자료에 따르면 Pi 5 는 USB-A 단자(PCIe 쪽 컨트롤러)로는 장치 모드가 안 되고,
-  전원 단자인 USB-C 로만 됩니다. 그래서 USB-C 를 데이터에 쓰는 동안 전원은 GPIO 헤더로 넣어야 합니다.
-  설정은 `/boot/firmware/config.txt` 에 `dtoverlay=dwc2,dr_mode=peripheral` 을 넣고 `g_serial` 모듈을 올리는 것입니다.
-  Pi 5 에서 `/dev/ttyGS0` 가 실제로 생기는지는 **확인하지 못했습니다**. 부팅 설정을 바꾸고 재부팅해야 하므로 조원과 상의한 뒤에 하세요.
+기존 UART/USB-직렬 어댑터 경로도 유지합니다. 다만 현재 선택한 구성에는 어댑터나 GPIO 전원 배선을 추가하지 않습니다. 설치 도구는 기존 USB gadget 또는 실행 중인 제어 프로그램이 있으면 자동으로 제거하지 않고 적용을 중단합니다.
 
 ### 부팅 때 자동으로 띄우기
 
-`kit-server.service` 가 예시입니다. 포트 이름을 정한 뒤 `/etc/systemd/system/` 에 넣고 `systemctl enable --now kit-server` 하면 됩니다.
-아직 설치하지 않았습니다(포트가 정해지지 않았고, Pi 의 시스템 설정을 바꾸는 일이라서).
+`setup_usb_serial.py`는 최신 `pi_host` 위치·실행 계정·Python을 확인한 후 `pendulum-kit-usb.service`를 생성합니다. 적용은 다음 부팅의 대기 서비스로 등록할 뿐 즉시 시작하지 않습니다. 기존 `kit-server.service` 예시는 그대로 보존하며 두 수신기를 동시에 실행하지 않습니다. 실제 설치는 아직 하지 않았습니다.
 
 ## 출처
 
 - [Using OTG mode on Raspberry Pi SBCs (라즈베리파이 백서)](https://pip-assets.raspberrypi.com/categories/685-app-notes-guides-whitepapers/documents/RP-009276-WP-1-Using%20OTG%20mode%20on%20Raspberry%20Pi%20SBCs.pdf)
 - [USB gadget mode in Raspberry Pi OS: SSH over USB](https://www.raspberrypi.com/news/usb-gadget-mode-in-raspberry-pi-os-ssh-over-usb/)
+- [Raspberry Pi 5 전원 사양](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#raspberry-pi-5)
