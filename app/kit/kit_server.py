@@ -40,6 +40,7 @@ import argparse
 import threading
 import collections
 import json
+import re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -60,6 +61,9 @@ HANG_COUNTS = 60
 STILL_MAX_S = 60.0
 OBS_N = 6
 MAX_VALUES = 200000
+MAX_CONTROL_BYTES = 32768
+MAX_CONTROL_SECONDS = 20.0
+CONTROL_COMPUTE_BUDGET = 0.010
 LEVEL_IQ = 60
 LEVEL_PULSE_S = 0.25
 LEVEL_RUN = (3, 120.0)
@@ -95,21 +99,35 @@ class Link:
         self.inq = queue.Queue()
         self.outq = queue.Queue(maxsize=4000)
         self.dropped = 0
+        self.active_session = None
+        self.reply_session = None
 
     def start(self):
         threading.Thread(target=self._reader, daemon=True).start()
         threading.Thread(target=self._writer, daemon=True).start()
 
     def send(self, line):
+        session = self.reply_session
+        if session is None or session is not self.active_session:
+            return
         try:
-            self.outq.put_nowait(line)
+            self.outq.put_nowait((session, line))
         except queue.Full:
             self.dropped += 1
 
     def _reader(self):
         while True:
             self._open()
-            self.inq.put(OPENED)
+            # A previous run may still be stopping. Its replies must never be
+            # delivered to a newly connected app, nor wait ahead of its hello.
+            while True:
+                try:
+                    self.outq.get_nowait()
+                except queue.Empty:
+                    break
+            session = object()
+            self.active_session = session
+            self.inq.put((session, OPENED))
             buf = b""
             while True:
                 try:
@@ -123,18 +141,21 @@ class Link:
                     line, buf = buf.split(b"\n", 1)
                     s = line.decode("utf-8", "replace").strip()
                     if s:
-                        self.inq.put(s)
+                        self.inq.put((session, s))
                 if len(buf) > 8192:
                     buf = b""
-            self.inq.put(CLOSED)
+            self.active_session = None
+            self.inq.put((session, CLOSED))
             self._close()
             time.sleep(0.3)
 
     def _writer(self):
         while True:
-            s = self.outq.get()
+            session, s = self.outq.get()
+            if session is not self.active_session:
+                continue
             try:
-                self._send((s + "\n").encode("utf-8"))
+                self._send((s + "\n").encode("utf-8"), session)
             except (OSError, AttributeError):
                 pass
 
@@ -157,9 +178,10 @@ class TcpLink(Link):
     def _recv(self):
         return self.sock.recv(4096)
 
-    def _send(self, data):
-        if self.sock is not None:
-            self.sock.sendall(data)
+    def _send(self, data, session):
+        sock = self.sock
+        if sock is not None and session is self.active_session:
+            sock.sendall(data)
 
     def _close(self):
         try:
@@ -173,6 +195,9 @@ class SerialLink(Link):
     """직렬 포트 115200 8N1 raw. pyserial 없이 termios 로 엽니다(Pi 에서만)."""
 
     def __init__(self, path, baud=115200):
+        import termios
+        if baud <= 0 or not hasattr(termios, "B%d" % baud):
+            raise ValueError("지원하지 않는 직렬 속도: %s" % baud)
         Link.__init__(self)
         self.path = path
         self.baud = baud
@@ -181,7 +206,9 @@ class SerialLink(Link):
 
     def _open(self):
         import termios
+        last_error = None
         while True:
+            fd = None
             try:
                 fd = os.open(self.path, os.O_RDWR | os.O_NOCTTY)
                 a = termios.tcgetattr(fd)
@@ -189,6 +216,7 @@ class SerialLink(Link):
                           termios.IGNCR | termios.ICRNL | termios.IXON | termios.IXOFF)
                 a[1] &= ~termios.OPOST
                 a[2] &= ~(termios.CSIZE | termios.PARENB | termios.CSTOPB)
+                a[2] &= ~getattr(termios, "CRTSCTS", 0)
                 a[2] |= termios.CS8 | termios.CLOCAL | termios.CREAD
                 a[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG | termios.IEXTEN)
                 sp = getattr(termios, "B%d" % self.baud)
@@ -200,15 +228,40 @@ class SerialLink(Link):
                 termios.tcflush(fd, termios.TCIOFLUSH)
                 self.fd = fd
                 return
-            except OSError:
+            except (OSError, termios.error) as e:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                message = "%s: %s" % (self.path, e)
+                if message != last_error:
+                    print("직렬 포트 대기:", message, flush=True)
+                    last_error = message
                 time.sleep(1.0)
 
     def _recv(self):
         return os.read(self.fd, 1024)
 
-    def _send(self, data):
-        if self.fd is not None:
-            os.write(self.fd, data)
+    def _send(self, data, session):
+        fd = self.fd
+        if fd is None or session is not self.active_session:
+            return
+        # Keep this connection's descriptor alive while the reader reconnects.
+        # Only the writer thread waits here; CAN control still uses put_nowait.
+        output = os.dup(fd)
+        try:
+            remaining = memoryview(data)
+            while remaining and session is self.active_session:
+                try:
+                    written = os.write(output, remaining)
+                except InterruptedError:
+                    continue
+                if written <= 0:
+                    raise OSError("직렬 포트에 쓸 수 없습니다")
+                remaining = remaining[written:]
+        finally:
+            os.close(output)
 
     def _close(self):
         try:
@@ -297,17 +350,24 @@ def load_host(host_dir):
 
 
 class Server:
-    def __init__(self, link, host, fake, log_dir):
+    def __init__(self, link, host, fake, log_dir, imu=None):
         import numpy as np
+        from mpu9250 import MPU9250, FakeMPU9250
         self.np = np
         self.link = link
         self.rp, self.session, self.canguard = host
         self.fake = fake
+        # Lazy I2C opening: constructing/connecting the server never opens CAN.
+        self.imu = imu if imu is not None else (FakeMPU9250() if fake else MPU9250())
         self.log_dir = log_dir
         self.actor = None
         self.crc = None
         self.raw = None
         self.up = None
+        self.control_up = None
+        self.control = None
+        self.control_crc = None
+        self.control_session = None
         self.last_end = "-"
         self.last_alive = 0.0
         self.alive_gap = 0.0
@@ -323,7 +383,24 @@ class Server:
         self.send(("M %s %s" % (code, text)).rstrip())
 
     def info(self):
-        self.send("I %s %s %d %d v2%s" % (NAME, VERSION, HZ, int(round(TAU * 1000)), " fake" if self.fake else ""))
+        self.send("I %s %s %d %d v2%s control1 imu1" % (NAME, VERSION, HZ, int(round(TAU * 1000)), " fake" if self.fake else ""))
+
+    def read_imu(self, parts, paused=False):
+        request_id = parts[1] if len(parts) == 2 else None
+        if len(parts) > 2 or (request_id is not None and not re.fullmatch(r"[A-Za-z0-9-]{1,63}", request_id)):
+            self.send('U {"status":"unavailable","fake":%s,"message":"Invalid IMU request id"}' % ("true" if self.fake else "false"))
+            return
+        if paused or self.up is not None or self.control_up is not None:
+            self.imu.reset()
+            result = dict(status="paused", fake=self.fake, message="키트 작업 중에는 IMU 수평 안내를 잠시 멈춥니다")
+        else:
+            result = self.imu.read()
+        if request_id is not None:
+            result["request_id"] = request_id
+        self.send("U " + json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+
+    def close(self):
+        self.imu.close()
 
     def status(self, state):
         self.send("K %s %s %s" % (state, self.crc or "-", self.last_end))
@@ -331,10 +408,18 @@ class Server:
     def loop(self):
         print("대기 중:", self.link.where, "(가짜 장치)" if self.fake else "", flush=True)
         while True:
-            line = self.link.inq.get()
+            connection, line = self.link.inq.get()
             if line is OPENED or line is CLOSED:
                 self.up = None
+                self.control_up = None
+                self.control = None
+                self.control_crc = None
+                self.control_session = None
+                self.imu.close()
                 continue
+            if connection is not self.link.active_session:
+                continue
+            self.link.reply_session = connection
             try:
                 self.handle(line)
             except Exception as e:
@@ -347,8 +432,25 @@ class Server:
             self.info()
         elif c == "Q":
             self.status("idle")
+        elif c == "U":
+            self.read_imu(p)
         elif c == "P":
             self.policy(p, line)
+        elif c == "D":
+            self.control_upload(p)
+        elif c == "B":
+            try:
+                secs = float(p[1]) if len(p) == 3 else -1.0
+            except ValueError:
+                secs = -1.0
+            if not 1.0 <= secs <= MAX_CONTROL_SECONDS:
+                self.send("E control seconds 1..%d" % MAX_CONTROL_SECONDS)
+                return
+            if (self.control is None or self.control_session is not self.link.reply_session
+                    or self.control_session is not self.link.active_session or p[2].lower() != self.control_crc):
+                self.send("B END nocontrol 0 upload controller for this connection first")
+                return
+            self.run_control(secs)
         elif c == "C":
             self.check()
         elif c == "L":
@@ -369,12 +471,74 @@ class Server:
         else:
             self.send("E cmd %s" % c[:20])
 
+    def control_upload(self, p):
+        """Receive bounded JSON data only. Upload and validation never open hardware."""
+        if len(p) >= 2 and p[1] == "BEGIN":
+            self.control_up = None
+            self.control = None
+            self.control_crc = None
+            self.control_session = None
+            try:
+                if len(p) != 4:
+                    raise ValueError("header")
+                count, crc = int(p[2]), p[3].lower()
+                if not 1 <= count <= MAX_CONTROL_BYTES:
+                    raise ValueError("length")
+                if len(crc) != 8 or any(c not in "0123456789abcdef" for c in crc):
+                    raise ValueError("crc")
+                self.control_up = dict(count=count, crc=crc, parts=[], encoded=0,
+                                       session=self.link.reply_session)
+            except ValueError as error:
+                self.send("E control %s" % error)
+            return
+        up = self.control_up
+        if up is None or up["session"] is not self.link.reply_session:
+            self.control_up = None
+            self.send("E control nobegin")
+            return
+        if len(p) == 2 and p[1] == "END":
+            self.control_up = None
+            try:
+                from classical_control import ClassicalController, decode_config
+                raw = base64.b64decode("".join(up["parts"]), validate=True)
+                if len(raw) != up["count"]:
+                    raise ValueError("length")
+                crc = "%08x" % (zlib.crc32(raw) & 0xFFFFFFFF)
+                if crc != up["crc"]:
+                    raise ValueError("crc")
+                config = decode_config(raw)
+                control = ClassicalController(config, expected_dt=float(self.rp.CONFIG["dt"]), expected_tau=TAU)
+                if self.link.active_session is not up["session"]:
+                    raise ValueError("connection changed")
+                self.control = control
+                self.control_crc = crc
+                self.control_session = up["session"]
+                self.send("D OK %s %s" % (crc, control.method))
+            except Exception as error:
+                self.control = None
+                self.control_crc = None
+                self.control_session = None
+                self.send("E control %s" % str(error).replace("\n", " ")[:200])
+            return
+        if len(p) == 2 and len(p[1]) <= 1024:
+            up["encoded"] += len(p[1])
+            if up["encoded"] <= 4 * ((up["count"] + 2) // 3):
+                up["parts"].append(p[1])
+                return
+        self.control_up = None
+        self.send("E control length or line")
+
     def policy(self, p, line):
         np = self.np
         if len(p) >= 2 and p[1] == "BEGIN":
+            self.up = None
             try:
+                if len(p) != 7 or p[5] not in ("0", "1"):
+                    raise ValueError("header")
                 n = int(p[2])
                 crc = p[3].lower()
+                if len(crc) != 8 or any(ch not in "0123456789abcdef" for ch in crc):
+                    raise ValueError("crc")
                 act = p[4]
                 squash = p[5] == "1"
                 sizes = [int(x) for x in p[6].split(",")]
@@ -383,7 +547,7 @@ class Server:
                 return
             need = sum(sizes[i + 1] * sizes[i] + sizes[i + 1] for i in range(len(sizes) - 1))
             if (act not in ("relu", "tanh") or len(sizes) < 2 or len(sizes) > 5 or sizes[0] != OBS_N or sizes[-1] != 1
-                    or max(sizes) > 256 or n != need or n > MAX_VALUES):
+                    or min(sizes) < 1 or max(sizes) > 256 or n != need or not 1 <= n <= MAX_VALUES):
                 self.send("E policy shape")
                 return
             self.up = dict(n=n, crc=crc, act=act, squash=squash, sizes=sizes, parts=[])
@@ -391,7 +555,7 @@ class Server:
         if self.up is None:
             self.send("E policy nobegin")
             return
-        if len(p) >= 2 and p[1] == "END":
+        if len(p) == 2 and p[1] == "END":
             up, self.up = self.up, None
             try:
                 raw = base64.b64decode("".join(up["parts"]), validate=True)
@@ -426,9 +590,11 @@ class Server:
         """실행·대기 중에 들어온 줄을 봅니다. 정지(X)와 연결 끊김은 Stop 으로 올립니다."""
         while True:
             try:
-                s = self.link.inq.get_nowait()
+                connection, s = self.link.inq.get_nowait()
             except queue.Empty:
                 return
+            if connection is not self.link.reply_session:
+                continue
             if s is OPENED:
                 continue
             if s is CLOSED:
@@ -443,6 +609,10 @@ class Server:
                 self.status("running")
             elif s == "H":
                 self.info()
+            elif s.split()[0] == "U":
+                # An idle request may cross a run/start command. Never read I2C
+                # here or turn it into an E busy that could abort the client run.
+                self.read_imu(s.split(), paused=True)
             else:
                 self.send("E busy %s" % s.split()[0][:20])
 
@@ -748,6 +918,261 @@ class Server:
             print("받침 IMU 감시 없음:", e, flush=True)
             return None
 
+    def control_cycle_state(self, cfg, state, alpha, alpha_dot, spin, now):
+        """Classical control uses the same measured coordinates and existing speed limits."""
+        required = (alpha, alpha_dot, state.get("a92"), state.get("speed_dps"), state.get("temp"))
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in required):
+            raise Stop("sensor", "non-finite or missing measured state")
+        if abs(alpha_dot) > cfg["pend_speed_limit"]:
+            raise Stop("pend_speed", "%.1f rad/s" % alpha_dot)
+        if abs(state["speed_dps"]) > cfg["arm_speed_limit_dps"]:
+            raise Stop("arm_speed", "%d dps" % state["speed_dps"])
+        if state["temp"] >= TEMP_MAX:
+            raise Stop("hot", "%d C" % state["temp"])
+        if spin.update(now, alpha):
+            raise Stop("spin", "%.1f turns in %.1f s" % (SPIN_TURNS, SPIN_WINDOW))
+
+    def run_control(self, seconds):
+        """Explicit B command: level preparation, energy swing-up, selected balance controller."""
+        rp, session, canguard = self.rp, self.session, self.canguard
+        control = self.control
+        cfg = dict(rp.CONFIG)
+        cfg["IQ_MAX"] = IQ_MAX
+        rows = []
+        reason, detail = "error", ""
+        self.control_late = 0
+        self.control_home = None
+        self.control_capture_s = None
+        self.level_fit = None
+        motor = pend = None
+        moved = False
+        self.last_alive = time.time()
+        self.alive_gap = 0.0
+        interrupted = None
+        try:
+            # The immutable payload was validated before hardware was opened.
+            # A backend parameter change since upload still must not alter its sample time.
+            if not math.isfinite(float(cfg["dt"])) or abs(float(cfg["dt"]) - control.dt) > 1e-12:
+                raise Stop("controller", "backend sample time changed after upload")
+            control.reset()
+            self.msg("check")
+            pend = rp.Pendulum(cfg)
+            motor = rp.Motor(cfg)
+            pre = session.preflight(motor.bus, pend.bus, "kit_server B " + control.method) or {}
+            self.alive_check()
+            self.msg("still")
+            C = self.zero_c()
+            self.wait_hanging(pend, pre.get("a92_start"), C)
+            self.msg("brake")
+            moved = True
+            motor.send_brake_release()
+            motor.wait_brake_released()
+            self.alive_check()
+            state = motor.send_torque(0)
+            if state is None:
+                raise Stop("motor", "no reply")
+            if state["temp"] >= TEMP_MAX:
+                raise Stop("hot", "%d C" % state["temp"])
+            self.msg("level")
+            self.level_fit = lv = self.level(motor, pend, LEVEL_RUN[0], LEVEL_RUN[1], C, "M")
+            self.msg("level", "ok tilt=%.2f dir=%.0f resid=%.1f sec=%.1f" % (
+                lv["tilt_deg"], lv["phi_deg"], lv["resid"], lv["seconds"]))
+            if lv["resid"] > LEVEL_RESID_MAX:
+                raise Stop("level", "resid %.1f counts" % lv["resid"])
+            if lv["tilt_deg"] > TILT_MAX_DEG:
+                raise Stop("tilt", "%.2f deg dir %.0f" % (lv["tilt_deg"], lv["phi_deg"]))
+            import kit_cal
+            zero = kit_cal.zero_fn(C, lv["A"], lv["phi_deg"])
+            self.alive_check()
+            state = motor.send_torque(0)
+            if state is None:
+                raise Stop("motor", "no reply after level preparation")
+            arm_start = motor.read_angle92()
+            if arm_start is None or not math.isfinite(arm_start):
+                raise Stop("motor", "no valid 0x92 reply after level preparation")
+            state["a92"] = arm_start
+            captured = self.control_feedback_loop(motor, pend, cfg, zero, state, arm_start, seconds, control, rows)
+            reason = "done" if captured else "nocapture"
+            if not captured:
+                detail = "swing-up did not reach the balance transfer gate within the run duration"
+        except Stop as failure:
+            reason, detail = failure.reason, failure.detail
+        except (session.PreflightError, canguard.CanGuardError) as failure:
+            reason, detail = "check", str(failure)
+        except (KeyboardInterrupt, SystemExit) as failure:
+            interrupted = failure
+            reason, detail = "stop", "receiver interrupted"
+        except Exception as failure:
+            reason, detail = "error", "%s: %s" % (type(failure).__name__, failure)
+        finally:
+            if motor is not None and moved:
+                try:
+                    rp.graceful_stop(motor, cfg)
+                except Exception as failure:
+                    detail = (detail + " / stop failed: %s" % failure).strip()
+                    if reason == "done":
+                        reason = "error"
+                    print("graceful_stop 실패:", failure, flush=True)
+            if motor is not None:
+                try:
+                    print("마지막 0x92 각도 저장:", session.record_end_angle(motor.bus), flush=True)
+                except Exception as failure:
+                    print("마지막 각도 저장 실패:", failure, flush=True)
+            self.close(motor, pend)
+        detail = str(detail).replace("\n", " ")[:300]
+        self.last_end = reason
+        self.send(("B END %s %d %s" % (reason, len(rows), detail)).rstrip())
+        self.save_control(control, rows, reason, detail, seconds, self.control_home, self.control_late)
+        if interrupted is not None:
+            raise interrupted
+
+    def control_feedback_loop(self, motor, pend, cfg, zero, state, arm_start, seconds, control, rows):
+        """The requested duration includes swing-up and balance, excluding level preparation."""
+        from classical_control import ControllerError
+        rp = self.rp
+        dt = float(cfg["dt"])
+        control.reset()
+        swing = control.swingup
+        spin = SpinWatch()
+        pend.prev_a = None
+        started = time.monotonic()
+        next_t = started
+        last_ok = last_angle = started
+        late, steps = 0, 0
+        captured = False
+        previous_phase = None
+        self.msg("swingup", "energy controller; balance transfer is an experimental gate")
+        self.send("B START %s %s" % (control.method, self.control_crc))
+        while time.monotonic() - started < seconds:
+            now = time.monotonic()
+            if now < next_t:
+                time.sleep(next_t - now)
+                now = time.monotonic()
+            elif now - next_t > 0.005:
+                late += 1
+                self.control_late = late
+            if now - started >= seconds:
+                break
+            next_t += dt
+            remaining = next_t - now
+            if remaining <= 0:
+                raise Stop("deadline", "control cycle missed its deadline before calculation")
+            cycle_deadline = time.perf_counter() + remaining
+            self.alive_check()
+            had_previous = pend.prev_a is not None
+            alpha, alpha_dot = self.read_alpha(pend, now, state.get("a92"), zero)
+            self.control_cycle_state(cfg, state, alpha, alpha_dot, spin, now)
+            theta_run = math.radians(state["a92"] - arm_start)
+            theta_dot = math.radians(state["speed_dps"])
+            error = rp.wrap(alpha - math.pi)
+            swing_state = [theta_run, alpha, theta_dot, alpha_dot]
+            if not captured and had_previous and swing.capture(swing_state):
+                captured = True
+                self.control_home = state["a92"]
+                self.control_capture_s = now - started
+                control.reset()
+                self.msg("balance", "home_deg=%.3f capture_s=%.3f reference_changed=1" % (
+                    self.control_home, self.control_capture_s))
+            phase = "balance" if captured else "swingup"
+            reference = self.control_home if captured else arm_start
+            theta = math.radians(state["a92"] - reference)
+            if captured and abs(error) > swing.release_angle:
+                raise Stop("balance_range", "balance domain exceeded; automatic re-swing is disabled")
+            controller = control if captured else swing
+            try:
+                vector = [theta, error, theta_dot, alpha_dot] if captured else swing_state
+                u = controller.step(vector, deadline=min(cycle_deadline, time.perf_counter() + CONTROL_COMPUTE_BUDGET))
+            except ControllerError as failure:
+                raise Stop(failure.reason, str(failure)) from failure
+            if not math.isfinite(u) or abs(u) > control.limit + 1e-9:
+                raise Stop("controller", "invalid controller output")
+            # A stop arriving during the calculation is handled before applying its result.
+            self.alive_check()
+            if time.perf_counter() >= cycle_deadline:
+                raise Stop("deadline", "calculation finished after the actuator deadline")
+            iq, tau_real, tau_unlim, braked = torque_path(rp, cfg, u, theta_dot, alpha)
+            tau_q = iq * 0.01 * cfg["KT"]
+            if time.perf_counter() >= cycle_deadline:
+                raise Stop("deadline", "actuator conversion finished after the cycle deadline")
+            t_ms = round((now - started) * 1000)
+            last = controller.last
+            qp = last.get("qp") or {}
+            meta = dict(t_ms=t_ms, phase=phase, requested=last["requested"], u=u,
+                        compute_ms=last["compute_ms"], qp_residual=qp.get("residual"),
+                        iterations=qp.get("iterations"), integral=last.get("integral"),
+                        parts=last.get("parts") or {})
+            row = dict(t=t_ms / 1000.0, phase=phase, theta=theta, theta_run=theta_run,
+                       arm_reference_deg=reference, error=error, alpha=alpha,
+                       theta_dot=theta_dot, alpha_dot=alpha_dot, requested=last["requested"],
+                       u=u, tau_cmd=tau_q, iq=iq, iq_reply_prev=state.get("iq"),
+                       a92_deg=state.get("a92"), temp_C=state.get("temp"),
+                       pend_raw=pend.last_raw, pend_zero_raw=pend.last_zero,
+                       tau_unlim=tau_unlim, brake_limited=braked,
+                       compute_ms=last["compute_ms"], qp_residual=qp.get("residual"),
+                       qp_iterations=qp.get("iterations"), integral=last.get("integral"),
+                       energy=last.get("energy"), target_energy=last.get("target"),
+                       command_status="attempted")
+            # Retain attempted output even if a CAN exchange throws or its reply is lost.
+            rows.append(row)
+            if time.perf_counter() >= cycle_deadline:
+                row["command_status"] = "deadline_not_sent"
+                raise Stop("deadline", "cycle expired before sending the command")
+            new = motor.send_torque(iq)
+            row["command_status"] = "reply" if new is not None else "no_reply"
+            if new is None:
+                if time.monotonic() - last_ok > cfg["watchdog"]:
+                    raise Stop("watchdog", "motor silent")
+            else:
+                a92 = motor.read_angle92()
+                if a92 is not None and math.isfinite(a92):
+                    new["a92"] = a92
+                    last_angle = time.monotonic()
+                else:
+                    new["a92"] = state.get("a92")
+                    if time.monotonic() - last_angle > cfg["watchdog"]:
+                        raise Stop("watchdog", "arm angle reply stale")
+                last_ok = time.monotonic()
+            if new is not None:
+                state = new
+            steps += 1
+            # Full diagnostics go to the Pi log each cycle. 10 Hz JSON + 50 Hz T
+            # keeps the original 115200-baud UART transport within its bandwidth.
+            if steps % 5 == 1 or phase != previous_phase:
+                self.send("V " + json.dumps(meta, separators=(",", ":"), allow_nan=False))
+            previous_phase = phase
+            self.send("T %d %d %d %d %d %d %d" % (
+                t_ms, round(math.degrees(theta) * 1000), round(math.degrees(alpha) * 1000),
+                round(math.degrees(theta_dot) * 1000), round(math.degrees(alpha_dot) * 1000),
+                round(tau_q / TAU * 1000), 32 if braked else 0))
+        return captured
+
+    def save_control(self, control, rows, reason, detail, seconds, arm_home, late):
+        """Classical runs have separate files and never overwrite/save a neural policy."""
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            base = os.path.join(self.log_dir, "kit_control_%s_%s_%06d" % (
+                control.method, time.strftime("%Y%m%d_%H%M%S"), time.time_ns() % 1000000))
+            columns = ["t", "phase", "theta", "theta_run", "arm_reference_deg", "error", "alpha", "theta_dot", "alpha_dot", "requested", "u",
+                       "tau_cmd", "iq", "iq_reply_prev", "a92_deg", "temp_C", "pend_raw", "pend_zero_raw",
+                       "tau_unlim", "brake_limited", "compute_ms", "qp_residual", "qp_iterations", "integral",
+                       "energy", "target_energy", "command_status"]
+            with open(base + ".csv", "w", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=columns)
+                writer.writeheader()
+                writer.writerows(rows)
+            with open(base + ".json", "w", encoding="utf-8") as fh:
+                json.dump(dict(mode="control", method=control.method, controller_crc=self.control_crc,
+                               config=control.config, end=reason, detail=detail, seconds=seconds,
+                               arm_home_deg=arm_home, level=self.level_fit, late_cycles=late,
+                               steps=len(rows), fake=self.fake, compute_budget_ms=CONTROL_COMPUTE_BUDGET * 1000.0,
+                               startup="energy-swingup-after-level", capture_s=self.control_capture_s,
+                               arm_reference="run start during swingup; capture position during balance",
+                               note="Gain design and USB source review do not establish physical stability."),
+                          fh, ensure_ascii=False, indent=2, allow_nan=False)
+            print("제어 실험 기록:", base + ".csv", flush=True)
+        except Exception as failure:
+            print("제어 실험 기록 저장 실패:", failure, flush=True)
+
     def run(self, seconds, note):
         rp, session, canguard = self.rp, self.session, self.canguard
         if self.actor is None:
@@ -946,12 +1371,25 @@ def main():
     ap.add_argument("--fake-tilt-deg", type=float, default=0.0, help="--fake: 받침 기울기")
     ap.add_argument("--fake-tilt-dir", type=float, default=0.0, help="--fake: 기울기 방향 (팔 0x92 각도 기준)")
     ap.add_argument("--fake-zero-shift", type=float, default=0.0, help="--fake: 진자 자석 영점이 session.py 와 다른 정도 (카운트)")
+    ap.add_argument("--imu-bus", type=int, default=1, help="베이스 MPU-9250 I2C 버스 번호 (기본 1)")
+    ap.add_argument("--imu-address", type=lambda value: int(value, 0), choices=(0x68, 0x69), default=0x68,
+                    help="MPU-9250 주소: 0x68 또는 0x69")
+    ap.add_argument("--imu-axes", default="x,y,z", help="베이스 X/Y/Z로 대응할 센서 축 (예: x,y,z 또는 y,-x,z)")
     ap.add_argument("--host-dir", default=None,
                     help="run_policy.py, session.py, canguard.py 가 있는 폴더 (기본: 이 폴더, 없으면 ../pi_host)")
     ap.add_argument("--log-dir", default=None, help="기본: <host-dir>/logs (가짜 장치는 <host-dir>/logs/fake)")
     a = ap.parse_args()
     if bool(a.serial) == bool(a.tcp):
         ap.error("--serial 과 --tcp 중 하나를 고르세요")
+    from mpu9250 import MPU9250, FakeMPU9250, axis_map
+    try:
+        axis_map(a.imu_axes)
+        if a.imu_bus < 0:
+            raise ValueError("imu bus must be non-negative")
+        imu = (FakeMPU9250(a.fake_tilt_deg, a.fake_tilt_dir) if a.fake else
+               MPU9250(a.imu_bus, a.imu_address, a.imu_axes))
+    except ValueError as error:
+        ap.error(str(error))
     if a.host_dir is None:
         a.host_dir = HERE if os.path.exists(os.path.join(HERE, "run_policy.py")) else os.path.join(HERE, "..", "pi_host")
     a.host_dir = os.path.abspath(a.host_dir)
@@ -973,11 +1411,13 @@ def main():
     else:
         link = SerialLink(a.serial, a.baud)
     link.start()
+    server = Server(link, host, a.fake, log_dir, imu=imu)
     try:
-        Server(link, host, a.fake, log_dir).loop()
+        server.loop()
     except KeyboardInterrupt:
         print("끝냄")
     finally:
+        server.close()
         del lock
 
 

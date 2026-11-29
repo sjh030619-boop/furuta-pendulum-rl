@@ -3,7 +3,7 @@
  * 화면은 하나입니다(엔트리 배치). 왼쪽에 실행 화면·시작하기·보조 창, 오른쪽에 살펴보기·블록·그래프·예시 규칙.
  * 활동 순서(1 살펴보기 → 2 점수 규칙 만들기 → 3 가르치고 시험하기)는 화면을 바꾸지 않고 지금 할 일만 알려 줍니다.
  *
- * 시작하기를 누르면 '시작하기 버튼을 클릭했을 때' 아래 블록을 위에서부터 실행합니다.
+ * 시작 묶음은 조건 → 학습 → 시험 순서로 구성합니다. 같은 규칙으로 이미 배웠으면 정책을 재사용합니다.
  *   · 따라 하기: 고르는 칸 아홉 조합마다 MuJoCo에서 미리 학습해 둔 정책을 불러오고, 그때 기록된 점수 곡선을 보여 줍니다.
  *   · 자유롭게 만들기: 가장 가까운 정책에서 출발해 화면 안에서 CEM으로 고쳐 배웁니다(몇 초~수십 초).
  * 실제 키트에서는 같은 정책이 시뮬레이션에서 진자를 세운 뒤에만 시험할 수 있습니다.
@@ -19,11 +19,124 @@
   var st = {
     mode: "guide", smooth: 1, effort: 1, env: "sim", tab: "intro", step: 1, done1: false,
     policy: null, policyKey: null, simOK: false, learnedSec: null, gate: null, fallback: null,
-    busy: false, run: null, trainer: null, anim: null,
+    busy: false, fileBusy: false, projectLoading: false, policyCheck: null, policyNeedsCheck: false,
+    savedResults: false, run: null, trainer: null, anim: null,
     kit: null, kitReady: false, runNo: 0, row: null, rowKey: null, prev: null
   };
 
+  st.classroom = PS.Classroom.empty(); st.learningSource = "정책 준비 전";
+  var inquiry = null, lessonSession = null;
   var simDev = new PS.SimDevice(C);
+  var classicalRun = null, classicalChecked = null, controlResume = false;
+  var controlRequests = new Set(), controlRunIds = new Set();
+  function controlPost(message) {
+    if (id('controlFrame').contentWindow && id('controlFrame').getAttribute('src') !== 'about:blank')
+      id('controlFrame').contentWindow.postMessage(message, '*');
+  }
+  function controlEvent(event, data, runId) { controlPost({type:'control-kit-event',event:event,data:data,runId:runId || null}); }
+  function controlStatus() {
+    var dev = st.kit, connected = !!(dev && dev.connected && st.kitReady);
+    return {connected:connected, capable:!!(connected && dev.info && dev.info.control1),
+      busy:!!(st.busy || st.fileBusy || devConnecting || kitChecking || (dev && dev.running)),
+      checked:!!(connected && classicalChecked === dev), name:connected ? dev.name : '',
+      port:connected ? dev.port : '', fake:!!(connected && dev.info.fake),
+      imu:connected ? dev.imu : {status:'disconnected'}};
+  }
+  function finishClassical(run, end) {
+    if (classicalRun !== run || run.finished) return;
+    run.finished = true; classicalRun = null;
+    st.busy = false; classicalChecked = null;
+    controlEvent('end', end, run.id); refresh();
+  }
+  function stopClassical() {
+    if (!classicalRun) return;
+    classicalRun.cancelled = true;
+    if (classicalRun.dev.running) classicalRun.dev.stop();
+    controlEvent('message', {code:'stopping',args:[classicalRun.phase]}, classicalRun.id);
+  }
+  id('mControl').addEventListener('click', function () {
+    if (st.busy || st.fileBusy || devConnecting || kitChecking) return;
+    controlRequests.clear();
+    id('controlFrame').src = 'control.html?v=20261128imu1';
+    id('controlDialog').showModal();
+  });
+  async function closeControlLab() {
+    if (classicalRun) { stopClassical(); return; }
+    if (kitChecking || devConnecting || controlResume) return;
+    try { if(lessonSession) await lessonSession.capture('control'); } catch(e) { projectMessage(e.message); return; }
+    if(lessonSession)lessonSession.detach('control');
+    id('controlDialog').close(); id('controlFrame').src = 'about:blank'; id('mControl').focus();
+  }
+  window.addEventListener('message', function (e) { if(e.source === id('controlFrame').contentWindow && e.data && e.data.type === 'control-lab-close') closeControlLab(); });
+  id('controlDialog').addEventListener('cancel', function (e) { e.preventDefault(); closeControlLab(); });
+  window.addEventListener('message', function (e) {
+    var request = e.data;
+    if (e.source !== id('controlFrame').contentWindow || !request || request.type !== 'control-kit-request') return;
+    if (typeof request.id !== 'string' || request.id.length > 100 || controlRequests.has(request.id)) return;
+    controlRequests.add(request.id);
+    if (controlRequests.size > 200) controlRequests.delete(controlRequests.values().next().value);
+    function reply(ok, data, error) { controlPost({type:'control-kit-response',id:request.id,ok:ok,data:data,error:error}); }
+    function fail(error) { reply(false, null, String(error && error.message || error)); }
+    try {
+      if (request.action === 'status') { reply(true, controlStatus()); return; }
+      if (request.action === 'stop') {
+        var matchesRun = !!(classicalRun && request.payload && request.payload.runId === classicalRun.id);
+        if (matchesRun) stopClassical();
+        reply(true, {requested:matchesRun}); return;
+      }
+      if (!id('controlDialog').open || st.busy || st.fileBusy || devConnecting || kitChecking || (st.kit && st.kit.running))
+        throw new Error('현재 작업이 끝난 뒤 다시 시도해 주세요');
+      if (request.action === 'connect') {
+        controlResume = true;
+        id('controlDialog').close(); // Keep the iframe alive while the shared port chooser is on screen.
+        openDevices(); reply(true, controlStatus()); return;
+      }
+      var dev = st.kit;
+      if (!dev || !st.kitReady || !dev.connected) throw new Error('키트를 먼저 연결해 주세요');
+      if (request.action === 'check') {
+        kitChecking = true; classicalChecked = null; refresh();
+        dev.check().then(function (check) {
+          if (st.kit !== dev || !dev.connected) throw new Error('점검 중 키트 연결이 바뀌었습니다');
+          if (!check.ok) throw new Error('키트 점검: ' + check.text);
+          classicalChecked = dev;
+          reply(true, Object.assign({check:check}, controlStatus()));
+        }).catch(fail).finally(function () { kitChecking = false; refresh(); });
+        return;
+      }
+      if (request.action !== 'start') throw new Error('지원하지 않는 제어실험실 요청입니다');
+      if (!dev.info.control1) throw new Error('Pi의 키트 수신기를 PID·LQR·LMPC 지원 버전으로 업데이트하세요');
+      if (classicalChecked !== dev) throw new Error('현재 연결에서 키트 점검을 먼저 완료해 주세요');
+      var payload = request.payload || {}, sent = payload.config, seconds = payload.seconds;
+      if (!sent || !sent.parameters || sent.method !== sent.parameters.method ||
+          typeof payload.runId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(payload.runId) || controlRunIds.has(payload.runId))
+        throw new Error('실험 설정 또는 실행 번호가 올바르지 않습니다');
+      if (!Number.isFinite(seconds) || seconds < 1 || seconds > 20) throw new Error('실물 실험 시간은 1~20초입니다');
+      // Rebuild from the app's own model and bounded lesson options, not arbitrary iframe coefficients.
+      var config = PS.ControlLab.buildHardwareConfig(C, sent.parameters);
+      if (JSON.stringify(config) !== JSON.stringify(sent)) throw new Error('제어기 설정이 현재 모델과 다릅니다. 제어실험실을 다시 열어 주세요');
+      var packed = PS.KitDevice.packController(config);
+      var run = {id:payload.runId,dev:dev,phase:'upload',cancelled:false,finished:false};
+      controlRunIds.add(run.id);
+      if (controlRunIds.size > 200) controlRunIds.delete(controlRunIds.values().next().value);
+      classicalRun = run; st.busy = true; refresh();
+      reply(true, {runId:run.id,crc:packed.crc});
+      controlEvent('message', {code:'upload',args:[]}, run.id);
+      dev.uploadController(config).then(function (crc) {
+        if (classicalRun !== run) return;
+        if (run.cancelled) { finishClassical(run, {reason:'cancelled',steps:0,detail:'제어기 전송 후 시작 요청을 취소했습니다'}); return; }
+        if (st.kit !== dev || !dev.connected) throw new Error('제어기를 보내는 중 키트 연결이 바뀌었습니다');
+        run.phase = 'running';
+        dev.runController(seconds, crc, {
+          onMsg:function (code,args) { if (classicalRun === run) controlEvent('message',{code:code,args:args},run.id); },
+          onState:function (state) { if (classicalRun === run) controlEvent('state',state,run.id); },
+          onControl:function (diagnostic) { if (classicalRun === run) controlEvent('control',diagnostic,run.id); },
+          onEnd:function (end) { finishClassical(run,end); }
+        });
+      }).catch(function (error) {
+        finishClassical(run,{reason:run.cancelled?'cancelled':'error',steps:0,detail:String(error && error.message || error)});
+      });
+    } catch (error) { fail(error); }
+  });
   var stage = new PS.Stage($('[data-stage="a"]'), { nums: true });
   var blocks = new PS.Blocks(id("boardHost"), id("palette"), id("rail"), {
     onChange: function () { changed(); },
@@ -45,7 +158,7 @@
     force: new PS.Chart(id("chForce"), { xlabel: "초", ymin: 0, ymax: 100, digits: 0 }),
     arm: new PS.Chart(id("chArm"), { xlabel: "초", ymin: 0, digits: 1 })
   };
-  function newRun() { return { label: "", curve: [], t: [], height: [], force: [], arm: [], secs: 10 }; }
+  function newRun() { return { label: "", curve: [], t: [], height: [], force: [], arm: [], error: [], velocity: [], action: [], secs: 10 }; }
   st.runData = newRun();
   st.rows = [];
   st.curRow = null;
@@ -65,7 +178,8 @@
       return out;
     }
     function idx(a) { return a.map(function (_v, i) { return i + 1; }); }
-    if (!which || which === "learn") charts.learn.set(ser(idx(c.curve), c.curve, p ? idx(p.curve) : [], p ? p.curve : []));
+    var comparableCurve=cr && cr.snapshot && st.curRow && st.curRow.snapshot && cr.snapshot.rewardKey===st.curRow.snapshot.rewardKey && cr.snapshot.learningSource===st.curRow.snapshot.learningSource;
+    if (!which || which === "learn") charts.learn.set(ser(idx(c.curve), c.curve, p && comparableCurve ? idx(p.curve) : [], p && comparableCurve ? p.curve : []));
     if (!which || which === "test") {
       var xm = Math.max(c.secs, p && p.t.length ? p.secs : 0);
       charts.height.set(ser(c.t, c.height, p ? p.t : [], p ? p.height : []), xm);
@@ -75,10 +189,12 @@
     id("gPrev").hidden = !p;
     id("gNote").textContent = cr ? "비교: " + cr.no + "회 · " + cr.label + " (왼쪽 기록 표에서 바꿀 수 있습니다)"
       : "한 번 더 시도하면 앞의 시도와 겹쳐 보입니다";
+    if(cr&&!comparableCurve)id("gNote").textContent+=" · 학습 곡선은 보상·준비 방식이 같을 때만 겹칩니다.";
   }
   window.addEventListener("resize", function () { drawCharts(); });
 
   var HINT = {
+    0: function () { return "개념을 익히고 길찾기·탐험·미래 보상을 직접 체험합니다"; },
     1: function () { return "미리 배운 에이전트를 실행해 보고, 학습지 2쪽에 본 것을 적습니다"; },
     2: function () {
       return st.mode === "guide"
@@ -135,7 +251,7 @@
     not_still: ["시작 못 함 (진자가 아래로 멈추지 않았습니다)", "시작 못 함"],
     check: ["시작 못 함 (키트 점검에서 걸렸습니다)", "시작 못 함"],
     hot: ["시작 못 함 (모터가 뜨겁습니다. 식힌 뒤 다시 하세요)", "모터 과열"],
-    link: ["연결이 끊겨 키트가 멈췄습니다", "연결 끊김"],
+    link: ["연결이 끊겨 실물 상태를 확인할 수 없습니다", "연결 끊김"],
     watchdog: ["모터가 응답하지 않아 멈췄습니다", "모터 응답 없음"],
     motor: ["모터가 응답하지 않아 시작하지 못했습니다", "모터 응답 없음"],
     nopolicy: ["키트에 정책이 없습니다", "키트 오류"],
@@ -197,12 +313,15 @@
       var u = mlp.forward(obs);
       sim.step(u);
       R[i] = r.fn(sim.phi(), sim.ald, sim.thd, u, sim.th);
+      if (r.lastError || !Number.isFinite(R[i])) throw blockCalculationError(r.lastError);
     }
     G[n - 1] = R[n - 1] / (1 - g);
-    for (i = n - 2; i >= 0; i--) G[i] = R[i] + g * G[i + 1];
+    if (!Number.isFinite(G[n - 1])) throw blockCalculationError();
+    for (i = n - 2; i >= 0; i--) { G[i] = R[i] + g * G[i + 1]; if (!Number.isFinite(G[i])) throw blockCalculationError(); }
     var lo = Infinity, hi = -Infinity;
     for (i = 0; i < n; i++) { lo = Math.min(lo, G[i]); hi = Math.max(hi, G[i]); }
     var span = hi - lo || 1;
+    if (!Number.isFinite(span)) throw blockCalculationError();
     for (i = 0; i < n; i++) G[i] = (G[i] - lo) / span;
     return G;
   }
@@ -215,33 +334,44 @@
     stage.label(label);
     stage.busy(true);
     stage.clearResult();
-    var dt = dev.ctrlDt, lastT = 0, n = 0;
+    var dt = dev.ctrlDt, lastT = 0, n = 0, failed = false, episode = null, latestReward = 0;
     if (dev.kind === "kit") stage.show({ t: 0, th: 0, al: 0, thd: 0, ald: 0, u: 0, flags: 0 }, { reward: 0, value: 0, peak: 0, tend: secs });
-    return PS.runEpisode(dev, function (o) { return mlp.forward(o); }, {
+    episode = PS.runEpisode(dev, function (o) { return mlp.forward(o); }, {
       seconds: secs,
       policy: mlp,
       onMsg: function (code, args) {
         stage.note(kitMsgText(code, args));
         if (code === "start") say("키트 실행 중");
       },
-      onTick: function (s) {
+      onSample: function (s) {
+        if (failed) return false;
         var phi = PS.wrap(s.al - Math.PI);
-        judge.tick(s, phi, Math.max(dt, s.t - lastT));
+        judge.tick(s, phi, s.t - lastT);
         lastT = s.t;
         var rv = r.fn(phi, s.ald, s.thd, s.u, s.th);
-        var vi = Math.min(vals.length - 1, Math.max(0, Math.round(s.t / dt)));
-        stage.show(s, { reward: rv, value: vals[vi], peak: judge.peak, tend: secs });
-        n++;
-        if (opts.live && r.trace && n % 3 === 0) blocks.live(r.trace(phi, s.ald, s.thd, s.u, s.th));
+        if (r.lastError || !Number.isFinite(rv)) {
+          failed = true; var error = blockCalculationError(r.lastError);
+          setTimeout(function () { if (st.run !== episode) return; st.run = null; episode.cancel(); blockFailure(error); }, 0);
+          return false;
+        }
+        latestReward = rv;
         if (rec) {
-          rec.t.push(s.t);
+          rec.t.push(s.t); rec.error.push(phi*180/Math.PI); rec.velocity.push(s.ald); rec.action.push(s.u);
           rec.height.push(50 * (1 + Math.cos(phi)));
           rec.force.push(Math.abs(s.u) * 100);
           rec.arm.push(Math.abs(s.th - judge.th0) / (2 * Math.PI));
-          if (n % 6 === 0 && st.tab === "graphs") drawCharts("test");
         }
       },
+      onTick: function (s) {
+        if (failed) return;
+        var vi = Math.min(vals.length - 1, Math.max(0, Math.round(s.t / dt)));
+        stage.show(s, { reward: latestReward, value: vals[vi], peak: judge.peak, tend: secs });
+        n++;
+        if (opts.live && r.trace && n % 3 === 0) blocks.live(r.trace(PS.wrap(s.al - Math.PI), s.ald, s.thd, s.u, s.th));
+        if (rec && n % 6 === 0 && st.tab === "graphs") drawCharts("test");
+      },
       onDone: function (s, end) {
+        if (failed) return;
         if (end) {
           judge.end = end;
           stage.note("");
@@ -256,6 +386,8 @@
         if (opts.onDone) opts.onDone(out, judge);
       }
     });
+    if(opts.record){var cancel=episode.cancel;episode.cancel=function(){cancel();if(!failed&&opts.onDone){failed=true;opts.onDone({ok:false,short:'중단',long:'사용자가 중단한 시험'},judge);}};}
+    return episode;
   }
 
   /* ── 살펴보기: 미리 배운 에이전트 ── */
@@ -279,12 +411,16 @@
 
   /* ── 규칙이 바뀌었을 때 ── */
   function changed() {
-    if (st.busy) return;
+    if (st.busy || st.projectLoading) return;
+    var currentRule = rule(), currentOptions = runOpts();
+    if (st.policy && currentRule.ok && st.policyKey === keyOf(currentRule, currentOptions)) { refresh(); return; }
     st.policy = null;
-    st.policyKey = null;
+    st.policyKey = null; st.learningSource = "정책 준비 전";
     st.simOK = false;
     st.gate = null;
     st.fallback = null;
+    st.policyNeedsCheck = false;
+    st.learnedSec = null;
     id("wrote").checked = false;
     id("trainBar").style.width = "0";
     id("learnState").textContent = "모델없음";
@@ -325,7 +461,7 @@
         st.policy = base;
         st.policyKey = key;
         st.gate = got.spec.gate === undefined ? null : got.spec.gate;
-        st.fallback = null;
+        st.fallback = null; st.learningSource = "SAC 사전 정책";
         id("learnState").textContent = "학습완료";
         id("trainMsg").textContent = "미리 학습해 둔 정책" + (st.gate === null ? "" : " · 안전 시험 " + st.gate + "/" + GT);
         then();
@@ -348,6 +484,7 @@
         st.policyKey = key;
         st.gate = res.gate;
         st.fallback = res.fallback;
+        st.learningSource = res.fallback ? "SAC 사전 정책 (CEM 후보 미채택: "+(res.fallback==="gate"?"고정 시험 미통과":"개선 없음")+")" : "CEM 추가 학습";
         st.learnedSec = (performance.now() - started) / 1000;
         id("learnState").textContent = "학습완료";
         id("trainMsg").textContent = res.fallback === "gate"
@@ -356,7 +493,23 @@
             ? "고쳐도 점수가 오르지 않아 미리 배운 정책을 그대로 씁니다"
             : st.learnedSec.toFixed(0) + "초 동안 고쳐 배웠습니다 · 안전 시험 " + res.gate + "/" + GT;
         then();
-      });
+      }, function (error, trainer) { if (st.trainer === trainer) blockFailure(error); });
+  }
+
+  function blockCalculationError(issue) {
+    var error = new Error(issue ? issue.message : "점수 계산이나 누적 결과가 너무 커졌어요. 숫자와 계산의 크기를 줄여 주세요.");
+    error.issue = issue || { level: "error", code: "score-overflow", id: null, message: error.message };
+    return error;
+  }
+  function blockFailure(error) {
+    if (st.trainer) st.trainer.stopped = true;
+    st.trainer = null; st.policy = null; st.policyKey = null; st.simOK = false; st.gate = null;
+    stage.busy(false); blocks.mark(null); blocks.live(null); setBusy(false);
+    id("learnState").textContent = "규칙 수정 필요";
+    id("trainMsg").textContent = "계산을 중단했습니다. 표시한 블록을 고쳐 주세요.";
+    var issue = error && error.issue || { level: "error", code: "calculation-failed", id: null, message: error && error.message || "계산을 마치지 못했어요. 규칙을 확인해 주세요." };
+    blocks.setCheck({ level: "error", msg: issue.message, issues: [issue] });
+    setTab("blocks"); blocks.focusIssue(issue); say(issue.message);
   }
 
   /* ── 결과 카드와 기록 ── */
@@ -367,7 +520,17 @@
   }
   function paintResult() {
     var L = st.lastResult;
-    if (!L) return;
+    if (!L) {
+      if (st.savedResults && st.curRow && st.curRow.m) {
+        var saved = st.curRow.m, banner = id("resBanner");
+        banner.hidden = false; banner.className = "banner";
+        banner.textContent = "저장된 실험 기록 · 현재 실행 결과는 아닙니다";
+        id("mUp").textContent = saved.up === null ? "못 세움" : saved.up.toFixed(1) + "초";
+        id("mForce").textContent = saved.force === null ? "-" : saved.force.toFixed(0);
+        id("mArm").textContent = saved.arm === null ? "-" : saved.arm.toFixed(1) + "바퀴";
+      }
+      return;
+    }
     var m = L.m, b = id("resBanner"), cr = compareRow(), p = cr && cr.m ? cr.m : {};
     var min = C.gate.pass_min, good = L.pass;
     b.hidden = false;
@@ -395,31 +558,33 @@
       c[5].textContent = m.arm === null || m.arm === undefined ? "-" : m.arm.toFixed(1);
     });
   }
+  function attachLogRow(row, index) {
+    row.tr = id("log").insertRow(index);
+    row.tr.innerHTML = '<td></td><td></td><td></td><td></td><td class="num"></td><td class="num"></td>';
+    row.tr.addEventListener("click", function () {
+      if (row === st.curRow) return;
+      st.pin = st.pin === row ? null : row;
+      paintRows(); paintResult(); drawCharts();
+    });
+  }
   function logRow(r, kit, out, judge) {
     var log = id("log");
     if (!st.curRow) {
       if (!st.rows.length) log.innerHTML = "";
       st.runNo++;
-      var row = { no: st.runNo, label: r.label || "직접 만든 규칙", text: r.text || "", sim: "-", kit: "-", m: null, data: null, tr: log.insertRow(0) };
-      row.tr.innerHTML = '<td></td><td></td><td></td><td></td><td class="num"></td><td class="num"></td>';
-      row.tr.addEventListener("click", function () {
-        if (row === st.curRow) return;
-        st.pin = st.pin === row ? null : row;
-        paintRows();
-        paintResult();
-        drawCharts();
-      });
+      var row = { no: st.runNo, label: r.label || "직접 만든 규칙", text: r.text || "", sim: "-", kit: "-", m: null, data: null };
+      attachLogRow(row, 0);
       st.rows.unshift(row);
       st.curRow = row;
-      while (st.rows.length > 8) {
-        var old = st.rows.pop();
-        if (st.pin === old) st.pin = null;
-        old.tr.remove();
-      }
+
     }
     st.curRow[kit ? "kit" : "sim"] = out.short;
     st.curRow.m = judge.metrics();
-    st.curRow.data = st.runData;
+    st.curRow.data = PS.Classroom.data(st.runData);
+    st.curRow.snapshot = PS.Classroom.data(st.experimentSnapshot);
+    st.curRow.analysis = PS.Classroom.metrics(st.runData.t.map(function(t,i){return {t:t,error:st.runData.error[i],velocity:st.runData.velocity[i],u:st.runData.action[i]};}));
+    var mission=st.classroom.missions[st.runMission]||(st.classroom.missions[st.runMission]={predict:'',observe:'',explain:'',runs:[],complete:false});
+    mission.runs.push(st.curRow.no);mission.complete=false;
     var gateOK = st.fallback !== "gate" && (st.gate === null || st.gate >= C.gate.pass_min);
     st.lastResult = { m: st.curRow.m, ok: out.ok, kit: kit, gate: st.gate, fallback: st.fallback, pass: kit ? out.ok : out.ok && gateOK };
     paintRows();
@@ -428,9 +593,11 @@
 
   function test(r, secs) {
     var kit = st.env === "kit", dev = kit ? st.kit : simDev;
+    st.runMission=st.classroom.active;
+    st.experimentSnapshot={rewardKey:r.key,options:runOpts(),modelSignature:JSON.stringify(PS.Project.runtime(C,PS.OBS_N)),source:kit?(dev.info?.fake?'fake':'kit'):'sim',start:kit?{kind:'observed'}:{arm:0,pendulum:0,armVelocity:0,pendulumVelocity:0},seconds:secs,learningSource:st.learningSource,policyDigest:PS.Classroom.digest(PS.Project.capturePolicy(st.policy)),createdAt:new Date().toISOString(),blocks:blocks.exportModel()};
     id("learnState").textContent = "학습완료";
     blocks.mark("test");
-    st.run = runTest(dev, kit ? "실제 키트" : "시뮬레이션", r, st.policy, secs, {
+    try { st.run = runTest(dev, kit ? "실제 키트" : "시뮬레이션", r, st.policy, secs, {
       record: true, live: true,
       onDone: function (out, judge) {
         st.run = null;
@@ -440,14 +607,54 @@
         blocks.mark(null);
         setBusy(false);
       }
-    });
+    }); } catch (error) { blockFailure(error); }
   }
 
   /* ── 시작하기 / 정지하기 ── */
+  function checkLoadedPolicy(then) {
+    var check = { stopped: false }, at = 0, passed = 0;
+    st.policyCheck = check;
+    id("learnState").textContent = "정책 확인중";
+    function next() {
+      if (check.stopped) return;
+      try {
+        if (at < GT) {
+          var ci = Math.floor(at / C.gate.starts.length), si = at % C.gate.starts.length;
+          var sim = new PS.Furuta(C, C.gate.conds[ci].over), startAt = C.gate.starts[si];
+          if (PS.learn.strictEpisode(sim, st.policy, startAt[0], startAt[1], C.gate.secs, C.gate.hold) >= 0) passed++;
+          at++;
+          id("trainBar").style.width = (100 * at / GT) + "%";
+          id("trainMsg").textContent = "불러온 정책의 시뮬레이션 안전 시험 " + at + "/" + GT;
+          setTimeout(next, 0);
+          return;
+        }
+        st.gate = passed;
+        st.fallback = null;
+        st.policyNeedsCheck = false;
+        st.policyCheck = null;
+        id("trainMsg").textContent = "불러온 정책 · 안전 시험 " + passed + "/" + GT;
+        then();
+      } catch (e) {
+        st.policyCheck = null;
+        st.gate = null; st.simOK = false;
+        id("learnState").textContent = "확인 필요";
+        say("불러온 정책을 확인하지 못했습니다. 규칙을 확인한 뒤 다시 시도하세요.");
+        setBusy(false);
+      }
+    }
+    setTimeout(next, 0);
+  }
   function start() {
-    if (st.busy) return;
+    if (st.busy || st.fileBusy || devConnecting || kitChecking) return;
+    if(st.rows.length>=100){say("수업 파일에는 시험 100회까지 보관합니다. 저장한 뒤 새 수업을 시작해 주세요.");return;}
     var r = rule(), o = runOpts(), key = keyOf(r, o);
-    if (!r.ok) { say("점수 블록이 없습니다. 점수 범주에서 끌어다 놓으세요."); setTab("blocks"); return; }
+    var checked = PS.reward.check(r);
+    if (!r.ok || checked.level === "error") {
+      say(checked.msg); setTab("blocks"); blocks.setCheck(checked);
+      var first = (checked.issues || []).find(function (issue) { return issue.level === "error"; });
+      if (first) blocks.focusIssue(first);
+      return;
+    }
     if (!id("wrote").checked) {
       say("학습지에 예상을 먼저 적고, 위의 '학습지에 예상을 적었어요'에 표시하세요.");
       id("wroteBox").classList.add("need");
@@ -457,16 +664,19 @@
     if (st.env === "kit") {
       if (!st.kitReady) { openDevices(); return; }
       if (st.kit.running) { say("키트가 아직 멈추는 중입니다. 잠깐 뒤에 다시 누르세요."); return; }
-      if (need || !st.simOK) { say("먼저 시뮬레이션에서 안전 시험을 통과해야 키트에서 시험할 수 있어요."); return; }
+      if (need || st.policyNeedsCheck || !st.simOK) { say("먼저 시뮬레이션에서 안전 시험을 통과해야 키트에서 시험할 수 있어요."); return; }
     }
     if (need && !o.learn) { say("'내 점수 규칙으로 정책 학습하기' 블록을 시작하기 아래에 붙이세요."); return; }
     if (!need && !o.test) { say("이미 배웠습니다. '초 동안 시험하기' 블록을 붙이면 시험합니다."); return; }
     say("");
     setStep(3, true);
     setBusy(true);
-    /* 새로 배우면 기록 표에 새 줄이 생깁니다. 같은 정책을 다시 시험만 하면 같은 줄을 고쳐 씁니다. */
-    var keep = need ? [] : st.runData.curve;
-    if (need) st.curRow = null;
+    /* Repeated tests preserve independent, immutable records. */
+    var keep = need ? [] : st.runData.curve.slice();
+    st.curRow = null;
+    st.savedResults = false;
+    st.lastResult = null;
+    id("resBanner").hidden = true;
     st.runData = newRun();
     st.runData.curve = keep;
     paintRows();
@@ -477,13 +687,24 @@
       if (o.test) test(r, o.test);
       else { blocks.mark(null); say("배우기만 했습니다. '초 동안 시험하기' 블록을 붙이면 시험합니다."); setBusy(false); }
     };
-    if (need) learn(r, o, key, after); else after();
+    if (need) learn(r, o, key, after);
+    else if (st.policyNeedsCheck) checkLoadedPolicy(after);
+    else after();
   }
   function stop() {
+    if (classicalRun) { stopClassical(); return; }
     if (!st.busy) return;
+    if (st.kit && st.kit._cal) { st.kit.stop(); say("키트 맞추기 정지를 기다립니다."); return; }
     if (st.run) { st.run.cancel(); st.run = null; }
     if (st.trainer) { st.trainer.stopped = true; st.trainer = null; id("learnState").textContent = "모델없음"; id("trainBar").style.width = "0"; }
     if (st.anim) { st.anim.stop = true; st.anim = null; id("learnState").textContent = "모델없음"; id("trainBar").style.width = "0"; }
+    if (st.policyCheck) {
+      st.policyCheck.stopped = true; st.policyCheck = null;
+      st.policyNeedsCheck = true; st.simOK = false;
+      id("learnState").textContent = "확인 필요";
+      id("trainMsg").textContent = "불러온 정책 확인을 중단했습니다";
+      id("trainBar").style.width = "0";
+    }
     stage.busy(false);
     stage.result("정지했습니다");
     blocks.live(null);
@@ -523,6 +744,7 @@
     id("mainTabs").querySelectorAll("button").forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.tab === tab)); });
     if (tab === "blocks") blocks.refresh();
     if (tab === "graphs") drawCharts();
+    if (tab === "inquiry" && inquiry) inquiry.refresh();
   }
   id("mainTabs").querySelectorAll("button").forEach(function (b) {
     b.addEventListener("click", function () {
@@ -540,10 +762,21 @@
 
   /* ── 활동 순서 ── */
   function setStep(n, keepTab) {
+    if (n === 0 && (st.busy || st.kitReady)) {
+      say("실행을 마치고 키트 연결을 끊은 뒤 배경지식을 열어 주세요.");
+      return;
+    }
     st.step = n;
-    if (!keepTab) setTab(n === 1 ? "intro" : "blocks");
+    document.body.classList.toggle("primer-open", n === 0);
+    id("primerPanel").hidden = n !== 0;
+    if (n === 0 && !id("primerFrame").getAttribute("src")) id("primerFrame").src = "primer.html?v=20261126model1";
+    if (n !== 0 && id("primerFrame").contentWindow) id("primerFrame").contentWindow.postMessage({ type: "primer-pause" }, "*");
+    if (!keepTab && n !== 0) setTab(n === 1 ? "intro" : "blocks");
     refresh();
   }
+  window.addEventListener("message", function (e) {
+    if (e.source === id("primerFrame").contentWindow && e.data && e.data.type === "primer-continue") setStep(1);
+  });
   document.querySelectorAll(".gstep").forEach(function (b) {
     b.addEventListener("click", function () { setStep(+b.dataset.step); });
   });
@@ -556,13 +789,26 @@
     EXAMPLES.forEach(function (ex) {
       var c = document.createElement("section");
       c.className = "card excard" + (ex.bad ? " bad" : "");
-      c.innerHTML = "<b></b><p class='muted'></p><button class='big alt'>이 규칙 불러오기</button>";
-      c.querySelector("b").textContent = ex.name;
+      c.innerHTML = "<h3></h3><p class='muted'></p><button class='big alt'>이 규칙 불러오기</button>";
+      c.querySelector("h3").textContent = ex.name;
       c.querySelector("p").textContent = ex.why;
+      if (ex.formula) {
+        var formula = document.createElement('div'); formula.className = 'reward-formula'; formula.textContent = ex.formula;
+        c.insertBefore(formula, c.querySelector('button'));
+      }
+      if (ex.sources) {
+        var sources = document.createElement('p'); sources.className = 'reward-sources'; sources.appendChild(document.createTextNode('코드 근거: '));
+        ex.sources.forEach(function (source, i) {
+          if (i) sources.appendChild(document.createTextNode(' · '));
+          var link = document.createElement('a'); link.textContent = source.label; link.href = source.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; sources.appendChild(link);
+        });
+        c.insertBefore(sources, c.querySelector('button'));
+      }
+      c.querySelector("button").setAttribute("aria-label", ex.name + " 규칙 불러오기");
       c.querySelector("button").addEventListener("click", function () {
-        if (st.busy) return;
+        if (st.busy || st.fileBusy) return;
         if (st.mode !== "free") { st.mode = "free"; blocks.setMode("free"); }
-        blocks.loadReward(ex.nodes);
+        blocks.loadReward(ex.nodes, ex.variables);
         setStep(2);
       });
       box.appendChild(c);
@@ -581,7 +827,7 @@
   id("mUndo").addEventListener("click", function () { if (!st.busy) blocks.undo(); });
   id("mRedo").addEventListener("click", function () { if (!st.busy) blocks.redo(); });
   window.addEventListener("keydown", function (e) {
-    if (st.busy || !(e.ctrlKey || e.metaKey)) return;
+    if (st.busy || st.fileBusy || !(e.ctrlKey || e.metaKey)) return;
     var tag = (e.target && e.target.tagName) || "";
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
     var k = e.key.toLowerCase();
@@ -590,87 +836,267 @@
   });
 
   /* ── 새로 만들기 / 불러오기 / 저장하기 / 도움말 ── */
+  function projectMessage(text) {
+    id("projectNotice").textContent = text;
+    id("projectNotice").hidden = !text;
+  }
+  function clearProjectResults() {
+    st.rows = []; st.runNo = 0; st.curRow = null; st.pin = null;
+    st.runData = newRun(); st.lastResult = null; st.savedResults = false;
+    id("log").innerHTML = "";
+    id("resBanner").hidden = true;
+    ["mUp", "mForce", "mArm"].forEach(function (name) { id(name).textContent = "-"; });
+    stage.busy(false); stage.clearResult(); stage.label("시뮬레이션");
+    simDev.reset(0, 0, 0, 0);
+    stage.show(simDev.state(), { tend: 10 });
+    blocks.live(null); blocks.mark(null);
+    id("preResult").hidden = true;
+  }
+  function projectSnapshot() {
+    var r = rule(), o = runOpts(), validPolicy = st.policy && st.policyKey === keyOf(r, o);
+    return {
+      app: "pendulum-studio", v: 4, name: id("projName").value || "회전 도립 진자 수업", savedAt: new Date().toISOString(),
+      mode: st.mode, smooth: st.smooth, effort: st.effort, blocks: blocks.exportModel(),
+      view: { step: st.step, tab: st.tab }, progress: { done1: st.done1, wrote: id("wrote").checked },
+      classroom: st.classroom,
+      runtime: PS.Project.runtime(C, PS.OBS_N),
+      learning: validPolicy ? { policy: PS.Project.capturePolicy(st.policy), key: st.policyKey, seconds: st.learnedSec, source: st.learningSource } : null,
+      results: {
+        runNo: st.runNo, currentNo: st.curRow ? st.curRow.no : null, pinnedNo: st.pin ? st.pin.no : null,
+        runData: st.runData,
+        rows: st.rows.map(function (row) {
+          return { no: row.no, label: row.label, text: row.text, sim: row.sim, kit: row.kit, m: row.m, data: row.data, snapshot: row.snapshot || null, analysis: row.analysis || null };
+        })
+      }
+    };
+  }
+  function loadProjectText(text, filename) {
+    // Decode and construct the policy before changing any current project state.
+    var decoded = PS.Project.decode(text), d = decoded.project;
+    if (d.runtime && !PS.Project.sameRuntime(d.runtime, PS.Project.runtime(C, PS.OBS_N))) {
+      throw new Error("이 수업 파일의 진자 모델·관측 규격이 현재 앱과 다릅니다. 저장할 때 사용한 앱 버전에서 열어 주세요.");
+    }
+    var r = d.mode === "guide" ? PS.reward.basic(d.smooth, d.effort) : PS.reward.blocks(d.blocks);
+    var o = d.mode === "guide" ? { gens: 24, pop: 20, sigma: 0.06 } : PS.reward.runOpts(d.blocks);
+    var expectedKey = d.mode === "guide" ? r.key : r.key + "|" + o.gens + "|" + o.pop + "|" + o.sigma;
+    var oldPolicyContract = !!(d.mode === "free" && d.learning && d.learning.key.indexOf("blocks:") === 0);
+    if (d.learning && d.learning.key !== expectedKey && !oldPolicyContract) throw new Error("저장된 정책과 점수 규칙·학습 조건이 서로 맞지 않습니다.");
+    var policy = d.learning && !oldPolicyContract ? new PS.MLP(d.learning.policy) : null;
+    st.projectLoading = true;
+    try {
+      if (!blocks.importModel(d.blocks)) throw new Error("블록 정보를 불러올 수 없습니다.");
+      st.smooth = d.smooth; st.effort = d.effort;
+      setMode(d.mode);
+      clearProjectResults();
+      id("projName").value = d.name;
+      st.policy = policy; st.policyKey = policy ? expectedKey : null;
+      st.learnedSec = policy ? d.learning.seconds : null;
+      st.learningSource = policy ? d.learning.source : "정책 준비 전";
+      st.classroom = d.classroom; if(lessonSession)lessonSession.restore(); if(inquiry)inquiry.reset();
+      st.simOK = false; st.gate = null; st.fallback = null;
+      st.policyNeedsCheck = !!policy;
+      st.env = "sim";
+      st.done1 = d.progress.done1; id("wrote").checked = d.progress.wrote;
+      id("wroteBox").classList.remove("need");
+      st.rows = d.results.rows;
+      st.runNo = d.results.runNo;
+      st.rows.forEach(function (row) { attachLogRow(row, -1); });
+      st.curRow = st.rows.find(function (row) { return row.no === d.results.currentNo; }) || null;
+      st.pin = st.rows.find(function (row) { return row.no === d.results.pinnedNo; }) || null;
+      st.runData = d.results.runData;
+      st.savedResults = st.rows.length > 0;
+      id("learnState").textContent = policy ? "정책 불러옴" : "모델없음";
+      id("trainBar").style.width = "0";
+      id("trainMsg").textContent = policy ? "시작하기를 누르면 불러온 정책을 시뮬레이션에서 다시 확인합니다" : "시작하기를 누르면 배웁니다";
+      setStep(d.view.step === 0 && st.kitReady ? 1 : d.view.step, true);
+      setTab(d.view.tab);
+      paintRows(); paintResult(); drawCharts(); refresh(); say("");
+    } finally { st.projectLoading = false; }
+    projectMessage(filename + " · " + (oldPolicyContract ? "블록·진행·실험 기록을 불러왔습니다. 규칙 식별 방식이 바뀌어 이전 정책은 적용하지 않았습니다. 현재 규칙으로 다시 학습해 주세요." : decoded.legacy ? "이전 작품의 블록과 조건을 불러왔습니다. 다음 저장부터 .pendulum 파일을 사용합니다."
+      : "수업을 불러왔습니다. 규칙·정책·기록을 확인하고 시뮬레이션에서 이어가세요."));
+  }
+  function fileFailure(error) {
+    var message = error && error.message ? error.message : "파일을 처리하지 못했습니다.";
+    projectMessage(message);
+    alert(message);
+  }
   id("mNew").addEventListener("click", function () {
-    if (st.busy) return;
-    if (!confirm("블록을 처음 상태로 되돌릴까요?")) return;
+    if (st.busy || st.fileBusy) return;
+    if (!confirm("새 수업을 시작할까요? 현재 블록·정책·실험 기록이 초기화됩니다. 보관하려면 먼저 저장하세요.")) return;
+    st.classroom=PS.Classroom.empty(); st.learningSource="정책 준비 전"; if(lessonSession)lessonSession.restore(); if(inquiry)inquiry.reset();
     st.smooth = 1; st.effort = 1;
     blocks.reset();
-    setMode(st.mode);
+    blocks.importModel(blocks.exportModel());
+    setMode("guide");
+    clearProjectResults();
+    st.done1 = false; st.env = "sim";
+    id("projName").value = "회전 도립 진자 수업";
+    setStep(st.kitReady ? 1 : 0);
+    drawCharts(); projectMessage("");
   });
-  id("mSave").addEventListener("click", function () {
-    var data = { app: "pendulum-studio", v: 2, name: id("projName").value, mode: st.mode, smooth: st.smooth, effort: st.effort, blocks: blocks.exportModel() };
-    var a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: "application/json" }));
-    a.download = (id("projName").value || "작품") + ".json";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  id("mSave").addEventListener("click", async function () {
+    if (st.busy || st.fileBusy) return;
+    var unfinished = blocks.inputIssues();
+    if (unfinished.length) { projectMessage("입력 중인 숫자를 먼저 완성하거나 Esc로 취소해 주세요. 잘못된 글자를 다른 숫자로 저장하지 않습니다."); setMode("free"); setTab("blocks"); blocks.focusIssue(unfinished[0]); return; }
+    st.fileBusy = true; refresh();
+    try {
+      projectMessage("");
+      if(lessonSession)await lessonSession.flush();
+      var text = PS.Project.encode(projectSnapshot()), name = PS.Project.filename(id("projName").value);
+      if (window.studio && window.studio.project) {
+        var result = await window.studio.project.save({ name: name, text: text });
+        if (result.error) throw new Error(result.error);
+        if (!result.canceled) projectMessage(result.name + " · 규칙·정책·미션·활동 0·제어 실험 기록을 저장했습니다.");
+      } else {
+        var a = document.createElement("a"), url = URL.createObjectURL(new Blob([text], { type: "application/json;charset=utf-8" }));
+        a.href = url; a.download = name;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        projectMessage(name + " · 수업 파일 다운로드를 요청했습니다.");
+      }
+    } catch (e) { fileFailure(e); }
+    finally { st.fileBusy = false; refresh(); }
   });
-  id("mOpen").addEventListener("click", function () { if (!st.busy) id("fileIn").click(); });
-  id("fileIn").addEventListener("change", function () {
+  id("mOpen").addEventListener("click", async function () {
+    if (st.busy || st.fileBusy) return;
+    if (!(window.studio && window.studio.project)) { id("fileIn").click(); return; }
+    st.fileBusy = true; refresh();
+    try {
+      projectMessage("");
+      var result = await window.studio.project.open();
+      if (result.error) throw new Error(result.error);
+      if (!result.canceled) loadProjectText(result.text, result.name);
+    } catch (e) { fileFailure(e); }
+    finally { st.fileBusy = false; refresh(); }
+  });
+  id("fileIn").addEventListener("change", async function () {
     var f = id("fileIn").files[0];
     if (!f) return;
-    var rd = new FileReader();
-    rd.onload = function () {
-      try {
-        var d = JSON.parse(rd.result);
-        if (d.app !== "pendulum-studio" || !blocks.importModel(d.blocks)) throw new Error("형식");
-        st.smooth = d.smooth === undefined ? 1 : +d.smooth;
-        st.effort = d.effort === undefined ? 1 : +d.effort;
-        if (d.name) id("projName").value = d.name;
-        setMode(d.mode === "free" ? "free" : "guide");
-        setStep(2);
-      } catch (e) {
-        alert("이 파일은 불러올 수 없습니다. Pendulum Studio 에서 저장한 파일인지 확인하세요.");
-      }
-      id("fileIn").value = "";
-    };
-    rd.readAsText(f);
+    if (st.busy || st.fileBusy) { id("fileIn").value = ""; return; }
+    st.fileBusy = true; refresh();
+    try {
+      if (!/\.(pendulum|json)$/i.test(f.name)) throw new Error(".pendulum 수업 파일 또는 이전 .json 작품 파일을 선택해 주세요.");
+      if (f.size > PS.Project.MAX_BYTES) throw new Error("수업 파일은 8 MB 이하만 불러올 수 있습니다.");
+      loadProjectText(await f.text(), f.name);
+    } catch (e) { fileFailure(e); }
+    finally { id("fileIn").value = ""; st.fileBusy = false; refresh(); }
   });
-  id("mHelp").addEventListener("click", function () {
-    alert("활동 순서\n" +
-      "1 살펴보기: 미리 배운 에이전트를 실행해 봅니다 (학습지 2쪽).\n" +
-      "2 점수 규칙 만들기: '매 순간 점수 매기기' 아래에 블록을 쌓습니다 (학습지 3쪽).\n" +
-      "3 가르치고 시험하기: 시작하기를 누르면 배우고 나서 시험합니다.\n\n" +
-      "블록을 누르면 왼쪽 아래 '블록 도움말'에 설명이 나옵니다.\n" +
-      "블록을 버리려면 휴지통이나 블록 꾸러미로 끌어다 놓으세요.");
+  var helpDialog = id("helpDialog"), helpReturnFocus = null;
+  var helpTabs = Array.from(helpDialog.querySelectorAll("[data-help-tab]"));
+  function showHelpTab(name, focus) {
+    if (!helpTabs.some(function (button) { return button.dataset.helpTab === name; })) return;
+    helpTabs.forEach(function (button) {
+      var active = button.dataset.helpTab === name;
+      button.setAttribute("aria-selected", String(active));
+      button.tabIndex = active ? 0 : -1;
+      if (active && focus) button.focus();
+    });
+    helpDialog.querySelectorAll("[data-help-panel]").forEach(function (panel) {
+      panel.hidden = panel.dataset.helpPanel !== name;
+    });
+    helpDialog.querySelector(".help-body").scrollTop = 0;
+  }
+  helpTabs.forEach(function (button, index) {
+    button.addEventListener("click", function () { showHelpTab(button.dataset.helpTab); });
+    button.addEventListener("keydown", function (e) {
+      var next = index;
+      if (e.key === "ArrowRight") next = (index + 1) % helpTabs.length;
+      else if (e.key === "ArrowLeft") next = (index + helpTabs.length - 1) % helpTabs.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = helpTabs.length - 1;
+      else return;
+      e.preventDefault();
+      showHelpTab(helpTabs[next].dataset.helpTab, true);
+    });
+  });
+  helpDialog.querySelectorAll("[data-help-close]").forEach(function (button) {
+    button.addEventListener("click", function () { helpDialog.close(); });
+  });
+  // Keep app-wide editing shortcuts from changing blocks behind this reading window.
+  helpDialog.addEventListener("keydown", function (e) { e.stopPropagation(); });
+  helpDialog.addEventListener("cancel", function (e) { e.preventDefault(); helpDialog.close(); });
+  helpDialog.addEventListener("close", function () {
+    var opener = helpReturnFocus;
+    helpReturnFocus = null;
+    if (opener && opener.isConnected) opener.focus({ preventScroll: true });
+  });
+  id("mHelp").addEventListener("click", function (e) {
+    if (helpDialog.open) return;
+    helpReturnFocus = e.currentTarget;
+    helpDialog.showModal();
+    showHelpTab("start", true);
   });
 
   /* ── 키트 연결 ── */
-  var devSel = null, devPorts = [];
+  var devSel = null, devPorts = [], devConnecting = false, devScanning = false, devScanVersion = 0, kitChecking = false;
+  var levelPanel = new PS.ImuLevelPanel(id('devLevelPanel'));
+  function paintBaseLevel() {
+    var dev = st.kit, connected = !!(dev && dev.connected);
+    id('devLevelPanel').hidden = !connected;
+    levelPanel.update(dev && dev.imu, connected, !!(dev && (dev.running || dev._uploading) || kitChecking));
+  }
 
   function openDevices() {
+    if (st.busy || st.fileBusy || kitChecking) return;
     id("devModal").classList.add("on");
     refreshPorts();
+    id("devClose").focus();
   }
-  function closeDevices() { id("devModal").classList.remove("on"); }
+  function closeDevices() {
+    if (devConnecting) return;
+    id('devModal').classList.remove('on');
+    if (controlResume) {
+      controlResume = false;
+      id('controlDialog').showModal(); id('controlFrame').focus();
+      controlEvent('status', controlStatus());
+    } else id('mConn').focus();
+  }
+
+  function paintDeviceControls() {
+    var connected = st.kit && st.kit.connected;
+    paintBaseLevel();
+    id("devConnect").disabled = devConnecting || devScanning || !devSel || !!(connected && st.kit.port === devSel);
+    id("devConnect").textContent = devConnecting ? "확인 중…" : connected && st.kit.port === devSel ? "연결됨" : "연결";
+    id("devRefresh").disabled = devConnecting || devScanning;
+    id("devClose").disabled = devConnecting;
+    id("devDisconnect").hidden = !connected;
+    id("devDisconnect").disabled = devConnecting || st.busy || kitChecking;
+    id("devConnected").hidden = !connected;
+    if (connected) id("devConnected").textContent = "연결 확인 · " + st.kit.port + " · " + st.kit.name + " · 프로그램 " + st.kit.info.fw + " · " + st.kit.info.hz + " Hz" + (st.kit.info.fake ? " · 가상 키트" : "");
+    id("devGrid").querySelectorAll("button").forEach(function (button) { button.disabled = devConnecting; });
+  }
 
   function refreshPorts() {
+    if (devConnecting || devScanning) return;
+    var scan = ++devScanVersion;
+    devScanning = true; paintDeviceControls();
     id("devNote").textContent = "키트를 찾는 중…";
     var api = window.studio && window.studio.serial;
     if (!api) {
-      devPorts = [];
+      devPorts = []; devSel = null; devScanning = false;
       id("devNote").textContent = "이 창에서는 키트를 연결할 수 없습니다. 설치한 Pendulum Studio 앱에서 연결하세요.";
       paintDevices();
       return;
     }
     api.available().then(function (ok) {
       if (!ok) {
-        devPorts = [];
-        id("devNote").textContent = "serialport 모듈이 설치되어 있지 않습니다. npm install 후 다시 열어 주세요.";
+        devPorts = []; devSel = null;
+        id("devNote").textContent = "USB 통신 모듈을 읽지 못했습니다. app 폴더에서 npm.cmd install 후 다시 열어 주세요.";
         paintDevices();
         return;
       }
       return api.list().then(function (ps) {
+        if (scan !== devScanVersion) return;
         devPorts = ps;
-        id("devNote").textContent = ps.length ? "키트를 고르고 연결을 누르세요." : "키트를 찾지 못했습니다. USB 케이블을 확인하세요.";
+        if (!ps.some(function (p) { return p.path === devSel; })) devSel = null;
+        id("devNote").textContent = ps.length ? "Pi에 연결한 포트를 직접 고르세요. 연결하면 키트 프로그램의 응답을 확인합니다." : "USB 직렬 포트가 없습니다. 케이블·Pi 장치 모드·어댑터를 확인하세요.";
         paintDevices();
       });
     }).catch(function (e) {
+      devPorts = []; devSel = null;
       id("devNote").textContent = String(e && e.message || e);
       paintDevices();
-    });
+    }).finally(function () { if (scan === devScanVersion) { devScanning = false; paintDeviceControls(); } });
   }
 
   function paintDevices() {
@@ -682,11 +1108,13 @@
       b.setAttribute("aria-pressed", String(devSel === p.path));
       b.innerHTML = '<span class="ic">🔌</span><b></b><span></span>';
       b.querySelector("b").textContent = p.path;
-      b.querySelector("span:last-child").textContent = (p.manufacturer || "USB 직렬 장치") + (p.vendorId ? "  " + p.vendorId + ":" + p.productId : "");
-      b.addEventListener("click", function () { devSel = p.path; paintDevices(); });
+      var bluetooth = /bluetooth|bthenum|bthmodem/i.test([p.manufacturer, p.friendlyName, p.pnpId].join(" "));
+      b.querySelector("span:last-child").textContent = (bluetooth ? "Bluetooth 포트 · USB 키트와 구분하세요" : p.friendlyName || p.manufacturer || "직렬 포트 · 장치 확인 필요") + (p.vendorId ? "  " + p.vendorId + ":" + p.productId : "");
+      b.addEventListener("click", function () { if (devConnecting) return; devSel = p.path; paintDevices(); });
       grid.appendChild(b);
     });
-    id("devConnect").disabled = !devSel;
+    if (!devPorts.length) { var empty = document.createElement("p"); empty.className = "device-empty"; empty.textContent = "인식된 직렬 포트가 여기에 표시됩니다. 연결 준비 후 ‘다시 찾기’를 눌러 주세요."; grid.appendChild(empty); }
+    paintDeviceControls();
   }
 
   id("mConn").addEventListener("click", openDevices);
@@ -694,42 +1122,77 @@
   id("devClose").addEventListener("click", closeDevices);
   id("devRefresh").addEventListener("click", refreshPorts);
   id("devConnect").addEventListener("click", function () {
-    if (!devSel) return;
+    if (!devSel || devConnecting || devScanning || st.busy || st.fileBusy || kitChecking) return;
+    if (st.kit && st.kit.connected && st.kit.port === devSel) return;
     var dev = new PS.KitDevice(devSel);
-    id("devNote").textContent = "연결하는 중…";
-    id("devConnect").disabled = true;
-    var old = st.kit && st.kit.connected ? st.kit.disconnect() : Promise.resolve();
+    id("calModal").classList.remove("on");
+    devConnecting = true; paintDeviceControls(); refresh();
+    id("devNote").textContent = "포트를 열고 Pi 키트 프로그램의 응답을 확인하는 중…";
+    var previous = st.kit; st.kit = null; setConn(false, "연결 확인 중");
+    var old = previous ? previous.disconnect() : Promise.resolve();
     old.then(function () { return dev.connect(); }).then(function () {
       st.kit = dev;
-      setConn(true, "키트 연결됨 · " + dev.name + (dev.info.fake ? " (가짜 장치)" : ""));
+      setConn(true, "키트 연결됨 · " + dev.port + (dev.info.fake ? " (가상 키트)" : ""));
       id("kitNote").textContent = "키트 프로그램 " + dev.info.fw + " · 제어 " + dev.info.hz + " Hz · 모터 힘 한계 " +
         (dev.info.tau_mNm / 1000).toFixed(2) + " N·m. 정책은 키트 안에서 실행됩니다.";
       id("kitCheckOut").textContent = "";
-      dev.on("alert", function (a) { id("alertLine").textContent = "키트: " + a.code + " " + a.message; });
-      dev.on("status", function (d) { if (!d.connected) { setConn(false, "연결이 끊어졌습니다"); refresh(); } });
-      closeDevices();
-      refresh();
-      dev.calInfo().then(function () { paintCalNote(); openCal(true); }).catch(function () { openCal(true); });
+      dev.on("alert", function (a) { if (st.kit === dev) id("alertLine").textContent = "키트: " + a.code + " " + a.message; });
+      dev.on('imu', function (sample) {
+        if (st.kit !== dev) return;
+        paintBaseLevel();
+        controlEvent('imu', sample);
+      });
+      dev.on("status", function (d) {
+        if (st.kit !== dev) return;
+        paintBaseLevel();
+        if (!d.connected) { setConn(false, "연결이 끊어졌습니다"); paintDeviceControls(); refresh(); }
+        controlEvent('status', controlStatus());
+      });
+      id("alertLine").textContent = "";
+      id("devNote").textContent = "연결됐습니다. 위 수평계로 받침을 조정한 뒤, 키트 점검 → 시뮬레이션 확인 → 실제 키트 시작 순서로 진행하세요.";
+      if (st.step === 0) setStep(1, true);
+      dev.calInfo().then(function () { if (st.kit === dev) paintCalNote(); }).catch(function (e) { if (st.kit === dev) id("kitCalOut").textContent = "저장된 맞추기 값을 읽지 못했습니다: " + (e.message || e); });
     }).catch(function (e) {
-      id("devConnect").disabled = false;
+      setConn(false, "Pi 응답을 확인하지 못했습니다");
       id("devNote").textContent = "연결 실패: " + (e && e.message || e);
-    });
+    }).finally(function () { devConnecting = false; paintDeviceControls(); refresh(); });
+  });
+  id("devDisconnect").addEventListener("click", function () {
+    if (devConnecting || st.busy || kitChecking || !st.kit) return;
+    var dev = st.kit; devConnecting = true; paintDeviceControls(); refresh();
+    dev.disconnect().then(function () { if (st.kit === dev) st.kit = null; setConn(false, "연결을 끊었습니다"); id("devNote").textContent = "연결을 끊었습니다. 다시 연결해도 정책 실행은 직접 시작해야 합니다."; })
+      .catch(function (e) { id("devNote").textContent = "연결 해제 오류: " + (e.message || e); })
+      .finally(function () { devConnecting = false; paintDeviceControls(); refresh(); });
+  });
+  id("devModal").addEventListener("keydown", function (e) {
+    e.stopPropagation();
+    if (e.key === "Escape") { e.preventDefault(); closeDevices(); }
+    if (e.key === "Tab") {
+      var items = Array.from(id("devModal").querySelectorAll("button:not(:disabled),select:not(:disabled),summary")).filter(function (el) { return el.getClientRects().length; });
+      var first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
   });
 
   /* 키트 점검: 모터를 움직이지 않고 읽기만 합니다. */
   id("kitCheck").addEventListener("click", function () {
     var out = id("kitCheckOut");
-    if (!st.kitReady || st.busy || st.kit.running) { out.textContent = "키트를 연결하고, 실행이 끝난 뒤에 눌러 주세요."; return; }
+    if (!st.kitReady || st.busy || devConnecting || kitChecking || st.kit.running) { out.textContent = "키트를 연결하고, 실행이 끝난 뒤에 눌러 주세요."; return; }
+    var checkedDevice = st.kit;
+    classicalChecked = null; kitChecking = true; refresh();
     out.textContent = "점검하는 중…";
-    st.kit.check().then(function (c) {
+    checkedDevice.check().then(function (c) {
+      if (st.kit !== checkedDevice || !checkedDevice.connected) throw new Error('점검 중 키트 연결이 바뀌었습니다');
       if (!c.ok) { out.textContent = "✖ 점검에서 걸렸습니다: " + c.text; return; }
+      classicalChecked = checkedDevice;
       var off = (c.raw - c.zero) * 360 / 4096, hang = Math.abs(off) <= 5.3;
       out.textContent = "✔ 모터 응답 정상 · 모터 온도 " + c.temp + "°C · 진자 " +
         (hang ? "아래로 매달림 (영점에서 " + off.toFixed(1) + "°)" : "아래에서 " + off.toFixed(0) + "° 벗어남 (멈출 때까지 기다린 뒤 시작합니다)");
-    }).catch(function (e) { out.textContent = "✖ " + (e && e.message || e); });
+    }).catch(function (e) { out.textContent = "✖ " + (e && e.message || e); }).finally(function () { kitChecking = false; refresh(); });
   });
 
-  /* ── 키트 맞추기 (연결할 때). 모터가 움직이므로 확인 단추를 눌러야 시작합니다.
+  /* ── 키트 맞추기 (연결 후 별도 버튼). 모터가 움직이므로 확인 단추를 눌러야 시작합니다.
    *    학습 범위는 s2r/s2r_env.py 의 RANGE (정책을 배운 조건의 폭) 그대로입니다. ── */
   var TRAIN = { Jm: [0.0210, 0.0260, 0.0245], Fc: [0.42, 0.85, 0.69], b: [0.06, 0.30, 0.17] };
 
@@ -770,7 +1233,7 @@
   }
 
   function openCal(fromConnect) {
-    if (!st.kitReady) return;
+    if (!st.kitReady || st.busy || st.fileBusy || devConnecting || kitChecking) return;
     var c = st.kit.cal;
     id("calLast").textContent = !c ? "" : c.none ? "이 키트는 아직 맞춘 적이 없습니다." :
       "마지막으로 맞춘 때: " + stampText(c.stamp) + " (키트 시계). 그 값을 그대로 써도 됩니다.";
@@ -790,7 +1253,7 @@
   id("kitCal").addEventListener("click", function () { openCal(false); });
   id("calGo").addEventListener("click", function () {
     var dev = st.kit;
-    if (!dev || !st.kitReady || st.busy || dev.running) { id("calProg").textContent = "실행이 끝난 뒤에 눌러 주세요."; return; }
+    if (!dev || !st.kitReady || st.busy || st.fileBusy || devConnecting || kitChecking || dev.running) { id("calProg").textContent = "실행이 끝난 뒤에 눌러 주세요."; return; }
     var steps = { check: "키트 점검 중…", still: "진자가 멈추기를 기다리는 중…", brake: "브레이크 푸는 중…", arm: "팔 마찰·관성 재는 중 (팔이 세게 돌았다 멈춥니다)…",
       swing: "팔을 잠그고 진자 흔들림 재는 중 (10초)…" };
     id("calGo").disabled = true;
@@ -821,6 +1284,7 @@
   });
 
   function setConn(on, text) {
+    if (!on) classicalChecked = null;
     st.kitReady = on;
     id("kitCheck").disabled = !on;
     id("kitCal").disabled = !on;
@@ -837,15 +1301,19 @@
     refresh();
   }
   function refresh() {
-    var r = rule(), lock = st.busy;
+    var r = rule(), lock = st.busy || st.fileBusy || devConnecting || kitChecking;
     blocks.setCheck(PS.reward.check(r));
     if (lock !== st.locked) { st.locked = lock; blocks.lock(lock); }
     id("btnStart").disabled = lock;
-    id("btnStop").disabled = !lock;
+    id("btnStop").disabled = !st.busy;
     id("wrote").disabled = lock;
     id("runPre").disabled = lock;
     id("mUndo").disabled = lock || !blocks.canUndo();
     id("mRedo").disabled = lock || !blocks.canRedo();
+    ["mNew", "mOpen", "mSave", "mControl", "mConn", "projName"].forEach(function (name) { id(name).disabled = lock; });
+    id("kitConnect").disabled = lock;
+    id("kitCheck").disabled = lock || !st.kitReady;
+    id("kitCal").disabled = lock || !st.kitReady;
     id("modeSeg").querySelectorAll("button").forEach(function (b) {
       b.setAttribute("aria-pressed", String(b.dataset.m === st.mode));
       b.disabled = lock;
@@ -856,11 +1324,16 @@
     });
     document.querySelectorAll(".gstep").forEach(function (b) {
       var n = +b.dataset.step;
+      b.disabled = st.fileBusy;
       b.setAttribute("aria-current", String(n === st.step));
       b.classList.toggle("done", (n === 1 && st.done1) || (n === 2 && id("wrote").checked) || (n === 3 && !!st.simOK));
     });
+    id("examples").querySelectorAll("button").forEach(function (b) { b.disabled = lock; });
     id("guideHint").textContent = HINT[st.step]();
-    id("wroteBox").style.visibility = st.step === 1 ? "hidden" : "visible";
+    id("wroteBox").style.visibility = st.step <= 1 ? "hidden" : "visible";
+    controlEvent('status', controlStatus());
+    if(inquiry && st.tab==="inquiry")inquiry.refresh();
+    scheduleAutosave();
   }
 
   /* ── 시작 ── */
@@ -879,12 +1352,42 @@
     paintExamples();
     drawCharts();
     blocks.setMode("guide", { smooth: st.smooth, effort: st.effort });
-    setStep(1);
+    setStep(0);
     /* 주소 뒤에 ?mode=free 또는 ?step=2 를 붙이면 그 상태로 엽니다 (미리보기·수업 자료용). */
     var q = new URLSearchParams(location.search);
     if (q.get("mode") === "free") setMode("free");
-    if (q.get("step")) setStep(Math.max(1, Math.min(3, +q.get("step") || 1)));
+    if (q.has("step")) setStep(Math.max(0, Math.min(3, +q.get("step") || 0)));
   }
 
-  boot();
+  var autosaveTimer=null, autosaveReady=false, recovery=null, autosaveFailed=false;
+  var AUTO_KEY='pendulum-classroom-autosave-v4';
+  try{recovery=localStorage.getItem(AUTO_KEY);}catch(_){}
+  function scheduleAutosave(){
+    if(!autosaveReady||recovery||st.projectLoading)return;
+    // A throttle, not a trailing debounce: continuous typing/status updates must
+    // not postpone the only recovery copy forever. Read current data when due.
+    if(autosaveTimer!==null)return;
+    autosaveTimer=setTimeout(function(){
+      autosaveTimer=null;
+      if(recovery||st.projectLoading)return;
+      if(st.busy||st.fileBusy||blocks.inputIssues().length)return;
+      try{localStorage.setItem(AUTO_KEY,PS.Project.encode(projectSnapshot()));autosaveFailed=false;}
+      catch(error){if(!autosaveFailed)projectMessage('자동 저장을 완료하지 못했습니다. 상단 저장하기로 .pendulum 파일을 보관해 주세요. '+error.message);autosaveFailed=true;}
+    },800);
+  }
+  lessonSession=new PS.LessonSession({state:()=>st.classroom,change:scheduleAutosave,error:e=>projectMessage('수업 기록: '+e.message)});
+  inquiry=new PS.ClassroomUI(id('inquiry'),{state:()=>st.classroom,rule:rule,model:()=>blocks.exportModel(),rows:()=>st.rows,busy:()=>st.busy||st.fileBusy,source:()=>st.learningSource,
+    change:scheduleAutosave,focus:blockId=>{setTab('blocks');blocks.focusIssue({id:blockId});},
+    loadExample:name=>{if(st.busy||st.fileBusy)return;var ex=PS.EXAMPLES.find(x=>x.name===name);if(!ex)return;st.mode='free';blocks.setMode('free');blocks.loadReward(ex.nodes,ex.variables);setStep(2);}
+  });
+  ['input','change','click'].forEach(event=>document.addEventListener(event,scheduleAutosave));
+  boot(); autosaveReady=true;
+  if(recovery){
+    const bar=document.createElement('aside');bar.className='recovery-bar';bar.setAttribute('aria-label','자동 저장 복구');
+    const label=document.createElement('span');label.textContent='이 PC에 자동 저장한 수업이 있습니다.';
+    const restore=document.createElement('button');restore.textContent='수업 복구';const discard=document.createElement('button');discard.textContent='자동 저장본 지우기';bar.append(label,restore,discard);document.body.append(bar);
+    restore.onclick=()=>{if(st.busy||st.fileBusy)return;try{loadProjectText(recovery,'자동 저장본');recovery=null;bar.remove();scheduleAutosave();}catch(e){label.textContent='복구하지 못했습니다: '+e.message;}};
+    discard.onclick=()=>{try{localStorage.removeItem(AUTO_KEY);}catch(_){}recovery=null;bar.remove();scheduleAutosave();};
+  }
+
 })(window.PS = window.PS || {});
