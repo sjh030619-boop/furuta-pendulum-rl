@@ -30,6 +30,8 @@ Pi의 `/home/pi/pendulum-studio-kit/`에 다음 파일을 함께 둔다.
 - `kit_server.py`
 - `kit_cal.py`
 - `classical_control.py` (PID·LQR·LMPC 및 스윙업 계산)
+- `mpu9250.py` (수평 안내. 없으면 수신기가 시작되지 않음)
+- `baseimu.py` (실행 중 받침 감시. 없으면 감시 없이 진행)
 - `setup_usb_serial.py`
 
 기존 `pi_host`에는 `run_policy.py`, `session.py`, `canguard.py`, `policy_np.py`, `kitparams.py`가 있어야 한다. 이 파일들은 이 작업에서 교체하지 않는다.
@@ -39,7 +41,7 @@ SSH 인증이 가능한 PC PowerShell에서는 다음처럼 복사할 수 있다
 ```powershell
 cd C:\Capstone1\furuta-pendulum-rl\app
 ssh pi@raspberrypi.local "mkdir -p /home/pi/pendulum-studio-kit"
-scp .\kit\kit_server.py .\kit\kit_cal.py .\kit\classical_control.py .\kit\setup_usb_serial.py pi@raspberrypi.local:/home/pi/pendulum-studio-kit/
+scp .\kit\kit_server.py .\kit\kit_cal.py .\kit\classical_control.py .\kit\mpu9250.py .\kit\baseimu.py .\kit\setup_usb_serial.py pi@raspberrypi.local:/home/pi/pendulum-studio-kit/
 ```
 
 ## 3. Pi에서 조회만 하기

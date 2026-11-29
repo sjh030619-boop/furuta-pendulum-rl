@@ -127,8 +127,8 @@ class MPU9250:
     def _open(self):
         self.bus = self.factory(self.bus_number)
         identity = self.bus.read_byte_data(self.address, 0x75)
-        if identity != 0x71:
-            raise ValueError("WHO_AM_I=0x%02X: MPU-9250(0x71)이 아닙니다. 주소와 센서 종류를 확인해 주세요" % identity)
+        if identity not in (0x70, 0x71, 0x73):
+            raise ValueError("WHO_AM_I=0x%02X: MPU-6500(0x70)·MPU-9250(0x71)·MPU-9255(0x73)이 아닙니다. 주소와 센서 종류를 확인해 주세요" % identity)
         # Only the explicitly selected, identity-checked IMU is configured.
         for register, value in ((0x6B, 0x01), (0x6C, 0x00), (0x1A, 0x04),
                                 (0x19, 0x09), (0x1B, 0x00), (0x1C, 0x00), (0x1D, 0x04), (0x38, 0x01)):

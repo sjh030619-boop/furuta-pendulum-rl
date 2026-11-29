@@ -59,7 +59,7 @@ P END
 ## 키트 → 앱
 
 ```
-I <name> <fw> <hz> <tau_mNm> v2 [fake] [control1] [imu1]  인사 답. 기능 토큰은 순서에 의존하지 않음
+I <name> <fw> <hz> <tau_mNm> v2 [fake] [control1] [imu1]  인사 답. 기능 토큰은 순서에 의존하지 않음. control1 은 수신기를 --classical 로 시작했을 때만 (키트 2.3.0부터)
 K <state> <policy_crc|-> <last_end|->         state: idle | running
 P OK <crc>
 C OK temp=<°C> raw=<진자 RAW> zero=<영점 RAW> spread=<0.5초 변동> a92=<팔 각도°> brake=<0|1>
@@ -155,6 +155,8 @@ U {"status":"ok","roll_deg":0.4,"pitch_deg":-0.3,"tilt_deg":0.5,"accel_g":1.001,
 ## 제어실험실 확장 `control1` (2026-11-26)
 
 기존 신경망 `P/R`과 별개다. 인사 응답은 `I <name> <fw> 50 2520 v2 [fake] control1`이며, 앱은 기능 표시가 없으면 고전 제어 시작을 막는다.
+
+**키트 2.3.0부터 기본은 꺼짐.** `kit_server.py --classical` 로 시작해야 `control1` 을 알리고 `D`·`B` 를 받는다. 꺼져 있으면 `E control disabled` 로 답한다. 제어기 게인이 rev11 모델에서 나오고 rev22 실기 검증이 없어서다. 켜면 `B` 실행에도 받침 IMU 감시(`base` 정지)가 들어간다.
 
 | 명령 | 응답·의미 |
 |---|---|

@@ -104,7 +104,7 @@
         return;
       }
       if (request.action !== 'start') throw new Error('지원하지 않는 제어실험실 요청입니다');
-      if (!dev.info.control1) throw new Error('Pi의 키트 수신기를 PID·LQR·LMPC 지원 버전으로 업데이트하세요');
+      if (!dev.info.control1) throw new Error('이 키트는 PID·LQR·LMPC 실물 실행이 꺼져 있습니다. 시뮬레이션으로 비교하세요 (켜려면 Pi의 키트 수신기를 --classical 로 시작)');
       if (classicalChecked !== dev) throw new Error('현재 연결에서 키트 점검을 먼저 완료해 주세요');
       var payload = request.payload || {}, sent = payload.config, seconds = payload.seconds;
       if (!sent || !sent.parameters || sent.method !== sent.parameters.method ||

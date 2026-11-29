@@ -45,7 +45,7 @@ import re
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 NAME = "furuta-rev11"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 HZ = 50
 TAU = 2.52
 IQ_MAX = 120
@@ -350,7 +350,8 @@ def load_host(host_dir):
 
 
 class Server:
-    def __init__(self, link, host, fake, log_dir, imu=None):
+    def __init__(self, link, host, fake, log_dir, imu=None, classical=False):
+        self.classical = classical
         import numpy as np
         from mpu9250 import MPU9250, FakeMPU9250
         self.np = np
@@ -383,7 +384,8 @@ class Server:
         self.send(("M %s %s" % (code, text)).rstrip())
 
     def info(self):
-        self.send("I %s %s %d %d v2%s control1 imu1" % (NAME, VERSION, HZ, int(round(TAU * 1000)), " fake" if self.fake else ""))
+        self.send("I %s %s %d %d v2%s%s imu1" % (NAME, VERSION, HZ, int(round(TAU * 1000)), " fake" if self.fake else "",
+                                                " control1" if self.classical else ""))
 
     def read_imu(self, parts, paused=False):
         request_id = parts[1] if len(parts) == 2 else None
@@ -399,7 +401,7 @@ class Server:
             result["request_id"] = request_id
         self.send("U " + json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
 
-    def close(self):
+    def shutdown(self):
         self.imu.close()
 
     def status(self, state):
@@ -436,6 +438,8 @@ class Server:
             self.read_imu(p)
         elif c == "P":
             self.policy(p, line)
+        elif c in ("D", "B") and not self.classical:
+            self.send("E control disabled: start the receiver with --classical")
         elif c == "D":
             self.control_upload(p)
         elif c == "B":
@@ -944,7 +948,7 @@ class Server:
         self.control_home = None
         self.control_capture_s = None
         self.level_fit = None
-        motor = pend = None
+        motor = pend = imu = None
         moved = False
         self.last_alive = time.time()
         self.alive_gap = 0.0
@@ -957,6 +961,7 @@ class Server:
             control.reset()
             self.msg("check")
             pend = rp.Pendulum(cfg)
+            imu = self.open_imu(pend)
             motor = rp.Motor(cfg)
             pre = session.preflight(motor.bus, pend.bus, "kit_server B " + control.method) or {}
             self.alive_check()
@@ -991,7 +996,7 @@ class Server:
             if arm_start is None or not math.isfinite(arm_start):
                 raise Stop("motor", "no valid 0x92 reply after level preparation")
             state["a92"] = arm_start
-            captured = self.control_feedback_loop(motor, pend, cfg, zero, state, arm_start, seconds, control, rows)
+            captured = self.control_feedback_loop(motor, pend, cfg, zero, state, arm_start, seconds, control, rows, imu)
             reason = "done" if captured else "nocapture"
             if not captured:
                 detail = "swing-up did not reach the balance transfer gate within the run duration"
@@ -1018,6 +1023,10 @@ class Server:
                     print("마지막 0x92 각도 저장:", session.record_end_angle(motor.bus), flush=True)
                 except Exception as failure:
                     print("마지막 각도 저장 실패:", failure, flush=True)
+            self.imu_max = None
+            if imu is not None:
+                imu.close()
+                self.imu_max = round(imu.max_dev, 3)
             self.close(motor, pend)
         detail = str(detail).replace("\n", " ")[:300]
         self.last_end = reason
@@ -1026,7 +1035,7 @@ class Server:
         if interrupted is not None:
             raise interrupted
 
-    def control_feedback_loop(self, motor, pend, cfg, zero, state, arm_start, seconds, control, rows):
+    def control_feedback_loop(self, motor, pend, cfg, zero, state, arm_start, seconds, control, rows, imu=None):
         """The requested duration includes swing-up and balance, excluding level preparation."""
         from classical_control import ControllerError
         rp = self.rp
@@ -1132,6 +1141,10 @@ class Server:
                     if time.monotonic() - last_angle > cfg["watchdog"]:
                         raise Stop("watchdog", "arm angle reply stale")
                 last_ok = time.monotonic()
+            if imu is not None:
+                row["imu_dev_deg"] = round(imu.update(), 3)
+                if imu.tripped:
+                    raise Stop("base", "imu read error" if imu.err >= imu.max_err else "imu change %.2f deg > %.1f" % (imu.dev, IMU_STOP_DEG))
             if new is not None:
                 state = new
             steps += 1
@@ -1155,7 +1168,8 @@ class Server:
             columns = ["t", "phase", "theta", "theta_run", "arm_reference_deg", "error", "alpha", "theta_dot", "alpha_dot", "requested", "u",
                        "tau_cmd", "iq", "iq_reply_prev", "a92_deg", "temp_C", "pend_raw", "pend_zero_raw",
                        "tau_unlim", "brake_limited", "compute_ms", "qp_residual", "qp_iterations", "integral",
-                       "energy", "target_energy", "command_status"]
+                       "energy", "target_energy", "command_status"] + (
+                           ["imu_dev_deg"] if any("imu_dev_deg" in r for r in rows) else [])
             with open(base + ".csv", "w", newline="") as fh:
                 writer = csv.DictWriter(fh, fieldnames=columns)
                 writer.writeheader()
@@ -1165,6 +1179,7 @@ class Server:
                                config=control.config, end=reason, detail=detail, seconds=seconds,
                                arm_home_deg=arm_home, level=self.level_fit, late_cycles=late,
                                steps=len(rows), fake=self.fake, compute_budget_ms=CONTROL_COMPUTE_BUDGET * 1000.0,
+                               imu_max_dev_deg=self.imu_max,
                                startup="energy-swingup-after-level", capture_s=self.control_capture_s,
                                arm_reference="run start during swingup; capture position during balance",
                                note="Gain design and USB source review do not establish physical stability."),
@@ -1375,6 +1390,8 @@ def main():
     ap.add_argument("--imu-address", type=lambda value: int(value, 0), choices=(0x68, 0x69), default=0x68,
                     help="MPU-9250 주소: 0x68 또는 0x69")
     ap.add_argument("--imu-axes", default="x,y,z", help="베이스 X/Y/Z로 대응할 센서 축 (예: x,y,z 또는 y,-x,z)")
+    ap.add_argument("--classical", action="store_true",
+                    help="PID·LQR·LMPC 실물 실행(D, B 명령)을 켬. 기본은 꺼짐: 앱의 제어 실험실은 시뮬레이션만 됨")
     ap.add_argument("--host-dir", default=None,
                     help="run_policy.py, session.py, canguard.py 가 있는 폴더 (기본: 이 폴더, 없으면 ../pi_host)")
     ap.add_argument("--log-dir", default=None, help="기본: <host-dir>/logs (가짜 장치는 <host-dir>/logs/fake)")
@@ -1411,13 +1428,13 @@ def main():
     else:
         link = SerialLink(a.serial, a.baud)
     link.start()
-    server = Server(link, host, a.fake, log_dir, imu=imu)
+    server = Server(link, host, a.fake, log_dir, imu=imu, classical=a.classical)
     try:
         server.loop()
     except KeyboardInterrupt:
         print("끝냄")
     finally:
-        server.close()
+        server.shutdown()
         del lock
 
 
