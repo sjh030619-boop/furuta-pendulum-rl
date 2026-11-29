@@ -68,6 +68,12 @@ class InclinometerTests(unittest.TestCase):
         imu.close()
         self.assertTrue(self.bus.closed)
 
+    def test_mpu6500_identity_is_accepted(self):
+        imu = self.make(identity=0x70)
+        result = self.settle(imu)
+        self.assertEqual(result['status'], 'ok')
+        self.assertIn((0x68, 0x1C, 0), self.bus.writes)
+
     def test_wrong_identity_writes_nothing_and_retries_after_interval(self):
         imu = self.make(identity=0x68)
         result = imu.read()
@@ -171,6 +177,7 @@ class ProtocolTests(unittest.TestCase):
         self.server = Server.__new__(Server)
         self.server.imu = FakeMPU9250(2)
         self.server.fake = True
+        self.server.classical = False
         self.server.up = self.server.control_up = None
         self.sent = []
         self.server.send = self.sent.append
@@ -180,6 +187,13 @@ class ProtocolTests(unittest.TestCase):
     def test_handshake_capability_and_nonce_roundtrip(self):
         self.server.info()
         self.assertIn(' imu1', self.sent[-1])
+        self.assertNotIn('control1', self.sent[-1])
+        self.server.handle('B 5 00000000')
+        self.assertTrue(self.sent[-1].startswith('E control disabled'))
+        self.server.classical = True
+        self.server.info()
+        self.assertIn(' control1', self.sent[-1])
+        self.server.classical = False
         self.server.handle('U abc-123')
         self.assertEqual(self.reply()['request_id'], 'abc-123')
         self.assertTrue(self.reply()['fake'])

@@ -17,7 +17,8 @@ const ctx = { window: {}, Math, Float64Array, console, setTimeout, performance: 
 ctx.window.PS = {};
 ctx.PS = ctx.window.PS;
 vm.createContext(ctx);
-for (const f of ["assets/model.js", "assets/policies.js", "js/physics.js", "js/blockdefs.js", "js/reward.js", "js/policy.js", "js/learn.js", "js/examples.js"]) {
+for (const f of ["assets/model.js", "assets/policies.js", "js/physics.js", "js/blockdefs.js", "js/block-checks.js", "js/reward.js", "js/policy.js", "js/learn.js", "js/examples.js"]) {
+  if (!fs.existsSync(path.join(SRC, f))) continue;
   vm.runInContext(fs.readFileSync(path.join(SRC, f), "utf8"), ctx);
 }
 const PS = ctx.window.PS, C = PS.MODEL, DEFS = PS.DEFS;
@@ -49,6 +50,8 @@ function modelOf(nodes) {
     return b.id;
   }
   M.scripts.reward = nodes.map(build);
+  /* 0.3.0 부터 규칙 점검이 시작하기 묶음도 같이 봅니다. 앱의 기본 묶음(학습하기 → 10초 시험하기)을 넣습니다. */
+  if (DEFS.learn && DEFS.test) M.scripts.run = [build({ t: "learn" }), build({ t: "test", a: [10] })];
   return M;
 }
 
