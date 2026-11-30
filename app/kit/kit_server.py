@@ -21,6 +21,8 @@ Motor, Pendulum, speed_torque_limit, brake_limit, torque_to_iq, graceful_stop �
 - 실행 중 멈춤 조건: 팔 1100 dps, 진자 25 rad/s (run_policy 와 같음), 진자가 1.5 s 에 두 바퀴 넘게 돎(계속 회전),
   모터 응답 없음 0.1 s, 앱의 살아 있음 신호(A) 2 s 끊김, 정지 명령(X), 모터 온도 65°C 이상(시작 전).
   받침 IMU(I2C 0x68)가 시작 때보다 2° 넘게 0.1 s 이상 달라짐 = 받침이 기울거나 밀리거나 들림 (baseimu.py, 2026-11-28).
+  진자 파손: 모터(팔)는 움직이는데 진자 엔코더 RAW 가 3 카운트 안에서 안 바뀜 = 진자가 일부러 약하게 둔 목에서 부러져
+  축 토막만 남았거나 엔코더 값이 멈춤 (broken_watch.py, 2026-11-30). 정책 실행(R)과 고전 제어(B) 모두.
   IMU 가 없거나 가짜 장치이면 이 감시 없이 진행합니다.
 - 끝날 때는 언제나 graceful_stop: iq 0 -> 0x81 -> 0x78 -> (속도 확인 뒤) 0x80.
 - 수평 측정·보정 중 멈춤 조건: 팔 600 dps, 모터 응답 3번 연속 없음, 앱 신호 끊김, 정지 명령, 진자가 12 s 안에 안 멈춤.
@@ -45,7 +47,7 @@ import re
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 NAME = "furuta-rev11"
-VERSION = "2.3.0"
+VERSION = "2.4.3"
 HZ = 50
 TAU = 2.52
 IQ_MAX = 120
@@ -341,9 +343,32 @@ class SpinWatch:
         return abs(self.un - self.hist[0][1]) > self.limit
 
 
+from broken_watch import BrokenWatch  # noqa: E402
+
+
+I2C_RETRY = {"n": 0, "last": ""}
+
+
+def retry_raw(read_once):
+    """진자 RAW 읽기가 I2C 오류(OSError)로 실패하면 1 ms 뒤 한 번 더 읽습니다(2026-11-30).
+    두 번째도 실패하면 오류를 그대로 올려 지금처럼 정지합니다. 11-30 실기에서 팔이 도는 중에만
+    Remote I/O error 가 한 번씩 났고, 멈춘 상태 5741번 읽기에서는 0번이었음(슬립링 접점 의심)."""
+    def pend_raw_now(pend):
+        try:
+            return read_once(pend)
+        except OSError as e:
+            I2C_RETRY["n"] += 1
+            I2C_RETRY["last"] = str(e)
+            print("진자 I2C 읽기 실패, 다시 읽음: %s" % e, flush=True)
+            time.sleep(0.001)
+            return read_once(pend)
+    return pend_raw_now
+
+
 def load_host(host_dir):
     sys.path.insert(0, host_dir)
     import run_policy as rp
+    rp.pend_raw_now = retry_raw(rp.pend_raw_now)
     import session
     import canguard
     return rp, session, canguard
@@ -376,6 +401,7 @@ class Server:
         self.level_fit = None
         self.cal = self.load_cal()
         self.imu_max = None
+        self.imu_spikes = None
 
     def send(self, line):
         self.link.send(line)
@@ -741,17 +767,39 @@ class Server:
         fit["stops"] = stops
         return fit
 
-    def read_alpha(self, pend, t, a92, zero):
-        """run_policy.Pendulum.read_alpha 와 같은 계산. 영점만 이번 실행의 수평 측정 식(zero)을 씁니다."""
+    def alpha_of(self, pend, raw, t, sgn):
+        """RAW 하나로 각도와 속도를 계산합니다(이전 값은 바꾸지 않음)."""
         rp = self.rp
-        raw = rp.pend_raw_now(pend)
-        pend.last_raw = raw
-        pend.last_zero = zero(a92)
-        sgn = pend.cfg["alpha_sign"] if pend.cfg["alpha_sign"] is not None else +1
-        a = rp.wrap(sgn * (raw - pend.last_zero) * 2 * math.pi / 4096.0)
+        a = rp.wrap(sgn * (raw - pend.last_zero) * 2 * math.pi / 4096.0
+                    + math.radians(getattr(self.session, "ZERO_UP_TRIM_DEG", 0.0)))   # 선 자리 영점 보정 (session.py)
         ad = 0.0
         if pend.prev_a is not None and t > pend.prev_t:
             ad = rp.wrap(a - pend.prev_a) / (t - pend.prev_t)
+        return a, ad
+
+    def read_alpha(self, pend, t, a92, zero):
+        """run_policy.Pendulum.read_alpha 와 같은 계산. 영점만 이번 실행의 수평 측정 식(zero)을 씁니다.
+        진자 속도가 정지 한계(pend_speed_limit)를 넘으면 그 자리에서 RAW 를 한 번 더 읽습니다(2026-11-30).
+        다시 읽은 값이 한계 안이면 첫 값을 센서 튐으로 보고 버립니다. 두 번 다 넘으면 그대로 돌려줘 정지합니다.
+        (11-30 실기: 멈춘 상태 5741번 읽기에서는 튐 0번, 움직일 때만 한 표본씩 튐 -> 한계값은 그대로, 한 표본 튐만 거름)"""
+        rp = self.rp
+        raw = rp.pend_raw_now(pend)
+        pend.last_zero = zero(a92)
+        sgn = pend.cfg["alpha_sign"] if pend.cfg["alpha_sign"] is not None else +1
+        a, ad = self.alpha_of(pend, raw, t, sgn)
+        lim = rp.CONFIG.get("pend_speed_limit")
+        if lim and abs(ad) > lim:
+            time.sleep(0.001)
+            raw2 = rp.pend_raw_now(pend)
+            a2, ad2 = self.alpha_of(pend, raw2, t, sgn)
+            if abs(ad2) <= lim:
+                if not hasattr(self, "glitches") or self.glitches is None:
+                    self.glitches = []
+                if len(self.glitches) < 50:
+                    self.glitches.append((round(t, 3), raw, raw2, round(ad, 1)))
+                print("진자 RAW 튐 무시: %d -> 다시 읽음 %d (%.1f rad/s)" % (raw, raw2, ad), flush=True)
+                raw, a, ad = raw2, a2, ad2
+        pend.last_raw = raw
         pend.prev_a, pend.prev_t = a, t
         return a, ad
 
@@ -1024,9 +1072,11 @@ class Server:
                 except Exception as failure:
                     print("마지막 각도 저장 실패:", failure, flush=True)
             self.imu_max = None
+            self.imu_spikes = None
             if imu is not None:
                 imu.close()
                 self.imu_max = round(imu.max_dev, 3)
+                self.imu_spikes = getattr(imu, "spikes", None)
             self.close(motor, pend)
         detail = str(detail).replace("\n", " ")[:300]
         self.last_end = reason
@@ -1043,7 +1093,9 @@ class Server:
         control.reset()
         swing = control.swingup
         spin = SpinWatch()
+        broken = BrokenWatch()
         pend.prev_a = None
+        self.glitches = []
         started = time.monotonic()
         next_t = started
         last_ok = last_angle = started
@@ -1071,6 +1123,8 @@ class Server:
             had_previous = pend.prev_a is not None
             alpha, alpha_dot = self.read_alpha(pend, now, state.get("a92"), zero)
             self.control_cycle_state(cfg, state, alpha, alpha_dot, spin, now)
+            if broken.update(now, state["speed_dps"], state.get("a92"), pend.last_raw):
+                raise Stop("broken", broken.why)
             theta_run = math.radians(state["a92"] - arm_start)
             theta_dot = math.radians(state["speed_dps"])
             error = rp.wrap(alpha - math.pi)
@@ -1239,7 +1293,9 @@ class Server:
                 raise Stop("motor", "no 0x92 reply")
             state["a92"] = theta_start
             pend.prev_a = None
+            self.glitches = []
             spin = SpinWatch()
+            broken = BrokenWatch()
             dt = cfg["dt"]
             self.send("R START %s" % crc)
             self.last_alive = time.time()
@@ -1268,6 +1324,8 @@ class Server:
                     raise Stop("arm_speed", "%d dps" % state["speed_dps"])
                 if spin.update(now, alpha):
                     raise Stop("spin", "%.1f turns in %.1f s" % (SPIN_TURNS, SPIN_WINDOW))
+                if broken.update(now, state["speed_dps"], state.get("a92"), pend.last_raw):
+                    raise Stop("broken", broken.why)
 
                 obs = [math.cos(theta), math.sin(theta), math.cos(alpha), math.sin(alpha),
                        theta_dot / 20.0, alpha_dot / 40.0]
@@ -1318,15 +1376,18 @@ class Server:
                 except Exception as e:
                     print("마지막 각도 저장 실패:", e)
             self.imu_max = None
+            self.imu_spikes = None
             if imu is not None:
                 imu.close()
                 self.imu_max = round(imu.max_dev, 3)
+                self.imu_spikes = getattr(imu, "spikes", None)
             self.close(motor, pend)
         detail = str(detail).replace("\n", " ")[:300]
         self.last_end = reason
         self.send(("R END %s %d %s" % (reason, steps, detail)).rstrip())
-        print("실행 끝: %s, %d 스텝, 늦은 주기 %d, 보내지 못한 줄 %d, 앱 신호 최대 간격 %.2f s %s" % (
-            reason, steps, late, self.link.dropped, self.alive_gap, detail), flush=True)
+        print("실행 끝: %s, %d 스텝, 늦은 주기 %d, 보내지 못한 줄 %d, 앱 신호 최대 간격 %.2f s, 진자 튐 %d, IMU 튐 %s %s" % (
+            reason, steps, late, self.link.dropped, self.alive_gap, len(getattr(self, "glitches", None) or []),
+            "%s, I2C 다시 읽기 %d (서버 시작 뒤 누적)" % (getattr(self, "imu_spikes", None), I2C_RETRY["n"]), detail), flush=True)
         self.save(rows, reason, detail, seconds, note, crc, late)
 
     def save(self, rows, reason, detail, seconds, note, crc, late):
@@ -1347,6 +1408,9 @@ class Server:
                     lv.get("C"), lv.get("A"), lv.get("phi_deg"), lv.get("tilt_deg"), lv.get("resid"), lv.get("seconds"),
                     lv.get("stops")))
                 fh.write("imu_max_dev_deg %s\n" % self.imu_max)
+                fh.write("imu_spikes %s\n" % getattr(self, "imu_spikes", None))
+                fh.write("i2c_retry %d %s\n" % (I2C_RETRY["n"], I2C_RETRY["last"]))
+                fh.write("pend_reread %d %s\n" % (len(getattr(self, "glitches", None) or []), getattr(self, "glitches", None) or []))
             if self.raw is not None and self.actor is not None and crc == self.crc:
                 a = self.actor
                 if len(a.layers) == 3 and a.act == "relu" and a.squash:
@@ -1386,6 +1450,7 @@ def main():
     ap.add_argument("--fake-tilt-deg", type=float, default=0.0, help="--fake: 받침 기울기")
     ap.add_argument("--fake-tilt-dir", type=float, default=0.0, help="--fake: 기울기 방향 (팔 0x92 각도 기준)")
     ap.add_argument("--fake-zero-shift", type=float, default=0.0, help="--fake: 진자 자석 영점이 session.py 와 다른 정도 (카운트)")
+    ap.add_argument("--fake-break-s", type=float, default=None, help="--fake: 브레이크를 푼 뒤 이 초가 지나면 진자가 부러진 것처럼 엔코더 값을 멈춤")
     ap.add_argument("--imu-bus", type=int, default=1, help="베이스 MPU-9250 I2C 버스 번호 (기본 1)")
     ap.add_argument("--imu-address", type=lambda value: int(value, 0), choices=(0x68, 0x69), default=0x68,
                     help="MPU-9250 주소: 0x68 또는 0x69")
@@ -1420,7 +1485,7 @@ def main():
     if a.fake:
         import kit_fake
         kit_fake.install(host[0], host[1], host[2], a.fake_swing_deg, a.fake_temp, a.fake_tilt_deg, a.fake_tilt_dir,
-                         a.fake_zero_shift)
+                         a.fake_zero_shift, a.fake_break_s)
     log_dir = a.log_dir or os.path.join(a.host_dir, "logs", "fake" if a.fake else "")
     if a.tcp:
         h, _, port = a.tcp.rpartition(":")

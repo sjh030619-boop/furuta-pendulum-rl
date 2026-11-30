@@ -7,6 +7,10 @@
 - 진동이 섞이지 않게 칩의 가속도 저역 필터를 5 Hz 로 바꿉니다(레지스터 0x1D = 6). close() 에서 원래 값으로 되돌립니다.
 - stop_deg 를 hold_s 동안 계속 넘으면 tripped = True. stop_deg 가 0 이하이면 기록만 하고 멈추지 않습니다.
 - 읽기 오류가 max_err 번 이어져도 tripped (reason 에 이유).
+- 2026-11-30: 원시 가속도에 최근 3개 중앙값(축마다)을 씌운 뒤 필터에 넣습니다. 한 표본만 튄 값은 걸러지고,
+  실제로 받침이 움직이면 두 표본(약 0.04 s) 뒤부터 그대로 보입니다. 정지 기준(stop_deg, hold_s)은 그대로.
+  중앙값과 5° 넘게 다른 표본 수를 spikes 로 셉니다(11-30 실기에서 한 표본 튐으로 받침 정지가 났음).
+- 2026-11-30: 읽기가 I2C 오류면 1 ms 뒤 한 번 더 읽습니다(retries 로 셈). 그래도 실패하면 지금처럼 오류로 셉니다.
 """
 import math
 import time
@@ -39,9 +43,16 @@ class BaseImu:
         self.max_dev = 0.0
         self.tripped = False
         self.reason = ""
+        self.hist = []
+        self.spikes = 0
 
     def read(self):
-        d = self.bus.read_i2c_block_data(ADDR, REG_ACCEL, 6)
+        try:
+            d = self.bus.read_i2c_block_data(ADDR, REG_ACCEL, 6)
+        except OSError:
+            self.retries = getattr(self, "retries", 0) + 1
+            time.sleep(0.001)
+            d = self.bus.read_i2c_block_data(ADDR, REG_ACCEL, 6)
         return [int.from_bytes(bytes(d[k:k + 2]), "big", signed=True) for k in (0, 2, 4)]
 
     def baseline(self, n=50, dt=0.01):
@@ -54,6 +65,7 @@ class BaseImu:
         if self.n0 < 1000:
             raise RuntimeError("IMU 가속도 값이 비정상 (크기 %.0f)" % self.n0)
         self.f = list(self.a0)
+        self.hist = [list(self.a0), list(self.a0)]
         spread = max(math.degrees(math.sqrt(sum((q[i] - self.a0[i]) ** 2 for i in range(3))) / self.n0) for q in v)
         return dict(a0=[round(c) for c in self.a0], norm=round(self.n0), spread_deg=round(spread, 3))
 
@@ -67,7 +79,11 @@ class BaseImu:
             if self.err >= self.max_err:
                 self.tripped, self.reason = True, "IMU 읽기 오류 %d번 연속 (%s)" % (self.err, e)
             return self.dev
-        self.f = [self.f[i] + self.k * (v[i] - self.f[i]) for i in range(3)]
+        self.hist = (self.hist + [v])[-3:]
+        m = [sorted(h[i] for h in self.hist)[len(self.hist) // 2] for i in range(3)]
+        if math.degrees(math.sqrt(sum((v[i] - m[i]) ** 2 for i in range(3))) / self.n0) > 5.0:
+            self.spikes += 1
+        self.f = [self.f[i] + self.k * (m[i] - self.f[i]) for i in range(3)]
         self.dev = math.degrees(math.sqrt(sum((self.f[i] - self.a0[i]) ** 2 for i in range(3))) / self.n0)
         self.max_dev = max(self.max_dev, self.dev)
         if self.stop_deg > 0 and self.dev > self.stop_deg:

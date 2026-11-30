@@ -52,7 +52,7 @@
     var W = this.host.clientWidth, H = this.host.clientHeight, svg = this.svg, o = this.opt;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     if (W < 60 || H < 50) return;
-    var L = 36, R = 10, T = 8, B = 20, pw = W - L - R, ph = H - T - B;
+    var L = o.left || 36, R = 10, T = 8, B = 20, pw = W - L - R, ph = H - T - B;
     var xmax = this.xmax || 0, lo = Infinity, hi = -Infinity, any = false;
     this.series.forEach(function (s) {
       for (var i = 0; i < s.y.length; i++) {

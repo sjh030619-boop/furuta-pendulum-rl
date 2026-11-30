@@ -166,20 +166,33 @@ class FakeCAN:
 
 
 class FakeI2C:
-    def __init__(self, plant, zero_c):
+    """break_s 가 있으면 브레이크를 푼 뒤 그 초가 지나 진자가 부러진 것처럼 RAW 를 멈춥니다(축 토막이 팔과 같이 돎)."""
+
+    def __init__(self, plant, zero_c, break_s=None):
         self.plant = plant
         self.zero_c = zero_c
+        self.break_s = break_s
+        self.t_unlock = None
+        self.frozen = None
 
     def read_i2c_block_data(self, addr, reg, n):
         self.plant.advance()
         raw = int(round(self.zero_c + wrap(self.plant.al) * 4096 / (2 * math.pi))) % 4096
+        if self.break_s is not None:
+            if self.t_unlock is None and not self.plant.locked:
+                self.t_unlock = time.time()
+            if self.t_unlock is not None and time.time() - self.t_unlock >= self.break_s:
+                if self.frozen is None:
+                    self.frozen = raw
+                    print("[가짜] 진자 부러짐: RAW %d 에서 멈춤" % raw, flush=True)
+                raw = self.frozen
         return [raw >> 8, raw & 0xFF]
 
     def close(self):
         pass
 
 
-def install(rp, session, canguard, swing_deg=0.0, temp=40, tilt_deg=0.0, tilt_dir=0.0, zero_shift=0.0):
+def install(rp, session, canguard, swing_deg=0.0, temp=40, tilt_deg=0.0, tilt_dir=0.0, zero_shift=0.0, break_s=None):
     """run_policy 모듈의 버스와 점검 함수를 가짜로 바꿉니다. 플랜트와 가짜 버스를 돌려줍니다."""
     import sys
     if "can" not in sys.modules:
@@ -192,7 +205,7 @@ def install(rp, session, canguard, swing_deg=0.0, temp=40, tilt_deg=0.0, tilt_di
     C = load_model()
     plant = Plant(C, al0=math.radians(swing_deg), tilt_deg=tilt_deg, tilt_dir=tilt_dir)
     bus = FakeCAN(plant, rp.CONFIG["KT"], temp)
-    i2c = FakeI2C(plant, session.ZERO_C + zero_shift)
+    i2c = FakeI2C(plant, session.ZERO_C + zero_shift, break_s)
 
     def motor_init(self, cfg):
         self.bus, self.cfg, self.req, self.rsp = bus, cfg, 0x141, 0x241

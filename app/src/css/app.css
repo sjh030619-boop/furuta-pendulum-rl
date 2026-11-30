@@ -320,7 +320,54 @@ h2 { font-size: 16px; line-height: 1.3; }
 .banner { padding: 6px 10px; border-radius: var(--r-ctl); font-size: 12px; font-weight: 700; border: 1px solid; flex-shrink: 0; }
 .banner.ok { background: var(--ok-bg); border-color: var(--ok-line); color: var(--ok); }
 .banner.bad { background: var(--bad-bg); border-color: var(--bad-line); color: var(--bad); }
-.metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; flex-shrink: 0; }
+.banner.warn { background: var(--warn-bg); border-color: var(--warn-line); color: var(--warn); }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; flex-shrink: 0; }
+.metricnote { font-size: 11px; margin-top: -4px; flex-shrink: 0; }
+#metrics div b small { display: block; font-size: 11px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.resrow { display: flex; gap: 6px; align-items: stretch; flex-shrink: 0; }
+.lpsteps { display: flex; gap: 4px; list-style: none; padding: 0; margin: 0; }
+.lpsteps li { flex: 1; text-align: center; font-size: 12px; font-weight: 700; padding: 5px 0; border-radius: var(--r-ctl); background: var(--hover); color: var(--faint); }
+.lpsteps li.now { background: var(--accent); color: #fff; }
+.lpsteps li.done { background: var(--accent-tint); color: var(--accent-dark); }
+.lphead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 700; }
+.lphead small { font-weight: 500; color: var(--muted); }
+.lphead b { font-size: 12px; color: var(--accent-dark); }
+.lpchart { position: relative; flex: 1 0 130px; min-height: 130px; border: 1px solid var(--line); border-radius: var(--r-ctl); }
+.lplegend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: var(--muted); margin-top: -2px; }
+.lplegend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 4px; }
+.lplegend i.lg-best { border-top-color: #3b6de4; }
+.lplegend i.lg-mean { border-top-color: #9db4ee; }
+.lplegend i.lg-base { border-top: 2px dashed #8a8880; }
+.lpexplain { font-size: 11.5px; color: var(--muted); line-height: 1.45; margin: 0; }
+.lpnote { font-size: 12.5px; font-weight: 700; color: var(--ink); margin: 0; min-height: 18px; }
+.lpmetrics table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.lpmetrics th, .lpmetrics td { padding: 4px 6px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+.lpmetrics th:first-child { text-align: left; }
+.lpmetrics thead th { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.lptier { font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.lprow { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.lprow .lpnote { flex: 1; min-width: 0; }
+.lprow .big { height: 32px; font-size: 13px; padding: 0 12px; white-space: nowrap; flex-shrink: 0; }
+.lprow .big[hidden] { display: none; }
+.lprow .big.warn { background: var(--orange); }
+.lphint { color: var(--faint); }
+.lplegend span[hidden] { display: none; }
+.subpane[data-pane="learn"] { overflow: auto; }
+.subpane[data-pane="learn"] .lpsteps, .subpane[data-pane="learn"] .lphead, .subpane[data-pane="learn"] .lplegend, .subpane[data-pane="learn"] .lpmetrics { flex-shrink: 0; }
+.lptier.ok { color: var(--ok); }
+.lptier.warn { color: var(--warn); }
+.lptier.block { color: var(--bad); }
+.resrow:has(> :not([hidden])) { min-height: 30px; }
+.resrow .banner { flex: 1; min-width: 0; display: flex; align-items: center; }
+.resrow .banner[hidden] { display: none; }
+.kitplay { display: flex; flex-direction: column; align-items: stretch; gap: 1px; flex-shrink: 0; }
+.kitplay[hidden] { display: none; }
+.kitplay .big { height: 30px; font-size: 13px; padding: 0 12px; white-space: nowrap; }
+.kitplay span { font-size: 10.5px; font-weight: 700; color: var(--ok); text-align: center; white-space: nowrap; }
+.kitplay.warn .big { background: var(--orange); }
+.kitplay.warn span { color: var(--warn); }
+.kitplay.block span { color: var(--bad); }
+#metrics #mRate small { white-space: normal; }
 .metrics div { border: 1px solid var(--line); border-radius: var(--r-ctl); padding: 5px 8px; font-size: 11.5px; color: var(--muted); }
 .metrics div b { display: block; color: var(--ink); font-size: 16px; white-space: nowrap; }
 .metrics div b small { font-size: 11.5px; color: var(--muted); font-weight: 500; }
@@ -666,3 +713,15 @@ td.num, th.num { text-align: right; }
 .recovery-bar { position: fixed; z-index: 100; top: 62px; left: 50%; transform: translateX(-50%); max-width: 90vw; width: 700px; background: #f5f8ff; border: 1px solid #8da9e2; border-radius: 12px; padding: 16px; box-shadow: 0 5px 25px #183a5022; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .recovery-bar[hidden] { display: none; }.recovery-bar button { padding: 8px 14px; cursor: pointer; }
 @media(max-width:1100px){.inquiry{padding:20px 16px}.inquiry-work{grid-template-columns:1fr}.inquiry-visual{flex-direction:row;gap:12px}.inquiry-visual svg{width:150px}.inquiry-panel{padding:16px}}
+
+.expic summary { cursor: pointer; display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border: 1px solid var(--accent-line); border-radius: 999px; background: var(--accent-tint); color: var(--accent-dark); font-size: 12px; font-weight: 700; }
+.expic[open] summary { margin-bottom: 8px; }
+.expreview .script.preview { zoom: .72; }
+.expreview { overflow-x: auto; padding: 8px; border-radius: 8px; background: #fbfdff; border: 1px solid var(--line); background-image: radial-gradient(#dfe9f1 1px, transparent 1px); background-size: 20px 20px; }
+.script.preview { position: static; }
+.expreview .block, .expreview .hatb { cursor: default; }
+.exmore summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.exmore .reward-formula { margin-top: 8px; }
+.body-drop { margin: 3px 0 3px 2px; width: 120px; height: 24px; border: 1.5px dashed #9fb7c8; border-radius: 6px; background: rgba(255, 255, 255, .6); }
+.board.locked .body-drop { opacity: .5; }
+.canvas .list.is-selected .body-drop { border-color: var(--accent); }

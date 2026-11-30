@@ -1,6 +1,6 @@
 {
   "name": "pendulum-studio",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "강화학습과 PID·LQR·LMPC를 비교하는 회전 도립 진자 학습 앱",
   "main": "main.js",
   "scripts": {

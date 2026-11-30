@@ -6,7 +6,7 @@
 <title>Pendulum Studio</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/nanum-gothic@5/700.css">
-<link rel="stylesheet" href="css/app.css?v=20261128inquiry2">
+<link rel="stylesheet" href="css/app.css?v=20261130metrics1">
 <link rel="stylesheet" href="css/imu-level.css?v=20261128imu1">
 </head>
 <body>
@@ -71,6 +71,7 @@
     <section class="card sub">
       <div class="tabs" id="subTabs">
         <button data-sub="res" aria-pressed="true">결과</button>
+        <button data-sub="learn" aria-pressed="false">학습 과정</button>
         <button data-sub="kit" aria-pressed="false">키트 상태</button>
         <button data-sub="help" aria-pressed="false">블록 도움말</button>
       </div>
@@ -80,18 +81,34 @@
           <div class="bar"><div id="trainBar"></div></div>
           <span class="muted" id="trainMsg"></span>
         </div>
-        <div class="banner" id="resBanner" hidden></div>
-        <div class="metrics" id="metrics">
-          <div>세우는 데 걸린 시간<b id="mUp">-</b></div>
-          <div>서 있을 때 모터 힘<b id="mForce">-</b></div>
-          <div>팔이 돌아간 정도<b id="mArm">-</b></div>
+        <div class="resrow">
+          <div class="banner" id="resBanner" hidden></div>
+          <div class="kitplay" id="kitPlay" hidden>
+            <button class="big" id="btnKitPlay">▶ 실제 키트에서 재생</button>
+            <span id="kitPlayNote"></span>
+          </div>
         </div>
+        <div class="metrics" id="metrics">
+          <div title="아래로 매달린 상태에서 처음 위로 서기까지 걸린 시간">세우는 시간<b id="mUp">-</b></div>
+          <div title="기울기 10° 안, 진자 속도 2 rad/s 안에 머문 시간의 합">직립 유지 시간<b id="mHold">-</b></div>
+          <div title="실행 전체 동안 모터 지령 크기의 평균 (최대 출력 = 100%)">모터 출력 크기<b id="mPower">-</b></div>
+          <div title="시뮬레이션: 물리 조건 × 시작 자세 40칸 안전 시험에서 선 비율 · 키트: 세운 횟수 / 재생 횟수">성공률<b id="mRate">-</b></div>
+        </div>
+        <p class="muted metricnote">점수(보상)는 규칙마다 기준이 달라 서로 비교하지 않습니다. 위 지표는 모든 규칙에 같은 기준입니다.</p>
         <div class="logwrap">
           <table>
-            <thead><tr><th title="기록을 누르면 그 시도가 그래프와 결과의 비교 대상이 됩니다">기록 <small>(눌러서 비교)</small></th><th>규칙</th><th>시뮬레이션</th><th>키트</th><th class="num">힘</th><th class="num">팔</th></tr></thead>
-            <tbody id="log"><tr><td colspan="6" class="muted">아직 기록이 없습니다. 시작하기를 눌러 보세요.</td></tr></tbody>
+            <thead><tr><th title="기록을 누르면 그 시도가 그래프와 결과의 비교 대상이 됩니다">기록 <small>(눌러서 비교)</small></th><th>규칙</th><th>시뮬레이션</th><th>키트</th><th class="num" title="직립 유지 시간(초) · 시뮬레이션 / 키트">유지</th><th class="num" title="모터 출력 크기(%) · 시뮬레이션 / 키트">출력</th><th class="num" title="시뮬레이션 안전 시험 · 키트 세운 횟수">성공률</th></tr></thead>
+            <tbody id="log"><tr><td colspan="7" class="muted">아직 기록이 없습니다. 시작하기를 눌러 보세요.</td></tr></tbody>
           </table>
         </div>
+      </div>
+      <div class="subpane" data-pane="learn">
+        <ol class="lpsteps"><li id="lpS1">1 학습</li><li id="lpS2">2 시뮬레이션 재생</li><li id="lpS3">3 실제 키트</li></ol>
+        <div class="lphead"><span>학습 곡선 <small>8초 시험 동안 받은 '매 순간 점수'의 평균 · 블록에서 만든 점수와 같은 단위</small></span><b id="lpScore"></b></div>
+        <div class="lpchart" id="lpChart"></div>
+        <div class="lplegend"><span><i class="lg-best"></i>이번 세대 최고</span><span id="lgBase"><i class="lg-base"></i>출발 정책</span><span class="lphint">파란 선이 점선보다 올라가면 규칙대로 배우는 중</span></div>
+        <div class="lprow"><p class="lpnote" id="lpNote">시작하기를 누르면 학습 과정이 여기에 그려집니다</p><span class="lptier" id="lpTier"></span><button class="big" id="lpKit" hidden>▶ 실제 키트에서 재생</button></div>
+        <div class="lpmetrics" id="lpMetrics" hidden></div>
       </div>
       <div class="subpane" data-pane="kit">
         <p class="kitline"><span class="dot" id="kitDot"></span><b id="kitState">키트가 연결되지 않았습니다</b></p>
@@ -378,16 +395,16 @@
 <script src="js/block-checks.js?v=20261128expressions1"></script>
 <script src="js/reward.js?v=20261128inquiry2"></script>
 <script src="js/policy.js?v=20261125q"></script>
-<script src="js/learn.js?v=20261126blocks2"></script>
+<script src="js/learn.js?v=20261130metrics1"></script>
 <script src="js/device.js?v=20261128sampling1"></script>
 <script src="js/imu-level.js?v=20261128imu1"></script>
-<script src="js/charts.js?v=20261125q"></script>
+<script src="js/charts.js?v=20261130metrics1"></script>
 <script src="js/stage.js?v=20261125q"></script>
 <script src="js/examples.js?v=20261128expressions1"></script>
 <script src="js/classroom-core.js?v=20261128inquiry2"></script>
-<script src="js/project.js?v=20261128inquiry2"></script>
+<script src="js/project.js?v=20261130metrics1"></script>
 <script src="js/classroom-ui.js?v=20261128inquiry2"></script>
-<script src="js/blocks.js?v=20261128expressions1"></script>
-<script src="js/app.js?v=20261128inquiry2"></script>
+<script src="js/blocks.js?v=20261130metrics1"></script>
+<script src="js/app.js?v=20261130metrics1"></script>
 </body>
 </html>

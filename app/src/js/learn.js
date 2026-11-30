@@ -120,6 +120,33 @@
     return pass;
   }
 
+  /* 키트로 보내기 전 안전 등급: 안전 시험 40칸을 끝까지 돌려, 세운 칸 수와 안전 정지(키트 정지 조건) 칸 수를 함께 셉니다.
+   *   ok    = 37칸 이상 세움, 안전 정지 0  -> 키트에서 바로 실행
+   *   warn  = 37칸 미만, 안전 정지 0        -> 키트 실행 전에 한 번 더 확인
+   *   block = 안전 정지 1칸 이상             -> 키트로 보내지 않음 (시뮬레이션에서만) */
+  function safety(C, mlp) {
+    var G = C.gate, obs = new Float64Array(PS.OBS_N), pass = 0, dead = 0, total = 0;
+    for (var c = 0; c < G.conds.length; c++) {
+      var sim = new PS.Furuta(C, G.conds[c].over), n = Math.round(G.secs / sim.ctrlDt), need = Math.round(G.hold / sim.ctrlDt);
+      for (var s = 0; s < G.starts.length; s++) {
+        var run = 0, ok = false;
+        sim.reset(G.starts[s][0], G.starts[s][1], 0, 0);
+        for (var i = 0; i < n && !sim.dead; i++) {
+          sim.obs(obs);
+          sim.step(mlp.forward(obs));
+          var phi = sim.phi();
+          run = (phi <= DEG5 && phi >= -DEG5 && sim.ald <= 0.5 && sim.ald >= -0.5) ? run + 1 : 0;
+          if (run >= need) ok = true;
+        }
+        total++;
+        if (ok) pass++;
+        if (sim.dead) dead++;
+      }
+    }
+    var tier = dead > 0 ? "block" : pass >= G.pass_min ? "ok" : "warn";
+    return { pass: pass, dead: dead, total: total, tier: tier };
+  }
+
   function Trainer(C, base, rule, opt) {
     opt = opt || {};
     this.C = C;
@@ -138,6 +165,7 @@
     this.mean = base.flatten();
     this.gen = 0;
     this.history = [];
+    this.historyMean = [];
     this.bestScore = -Infinity;
     this.done = false;
     this.mids = [];
@@ -159,6 +187,7 @@
     this.sigma *= this.decay;
     if (cand[0].s > this.bestScore) { this.bestScore = cand[0].s; this.best.load(cand[0].v); }
     this.history.push(cand[0].s);
+    this.historyMean.push(cand.reduce(function (a, c) { return a + c.s; }, 0) / cand.length);
     this.gen++;
     if (this.gen === Math.floor(this.gens / 3) || this.gen === Math.floor(2 * this.gens / 3)) this.mids.push(Float64Array.from(next));
     if (this.gen >= this.gens) this.done = true;
@@ -269,5 +298,5 @@
     return tr;
   }
 
-  PS.learn = { run: run, Trainer: Trainer, score: score, gate: gate, strictEpisode: strictEpisode, STARTS: STARTS };
+  PS.learn = { run: run, Trainer: Trainer, score: score, gate: gate, safety: safety, strictEpisode: strictEpisode, STARTS: STARTS };
 })(window.PS = window.PS || {});

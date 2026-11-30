@@ -264,7 +264,7 @@
       inp.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
       return inp;
     }
-    function ddField(b, p, c, preview) {
+    function ddField(b, p, c, preview, model) {
       var sel = document.createElement("select");
       sel.className = "dd";
       sel.style.background = c.dark;
@@ -272,7 +272,7 @@
       p.opts.forEach(function (o) {
         var e = document.createElement("option");
         e.value = String(o[0]);
-        e.textContent = p.dd === 'variable' ? PS.variableName(M, o[0]) : o[1];
+        e.textContent = p.dd === 'variable' ? PS.variableName(preview && model ? model : M, o[0]) : o[1];
         sel.appendChild(e);
       });
       sel.value = String(b.f[p.dd]);
@@ -325,7 +325,7 @@
           el.appendChild(sp);
           k++;
         } else if (p.dd) {
-          el.appendChild(ddField(b, p, c, preview));
+          el.appendChild(ddField(b, p, c, preview, model));
         }
       });
       if (d.shape === "stk" || d.shape === "c") {
@@ -378,7 +378,7 @@
             mid.textContent = d.mid || "";
             el.appendChild(mid);
           }
-          var body = preview ? document.createElement("div") : listEl("body:" + b.id + ":" + i, list, d.dom, model);
+          var body = preview ? previewList(list, model) : listEl("body:" + b.id + ":" + i, list, d.dom, model);
           body.classList.add("cbody");
           el.appendChild(body);
         });
@@ -391,6 +391,12 @@
       if (!preview) { el.tabIndex = 0; el.setAttribute("role", "group"); el.setAttribute("aria-label", (d.name || PS.reward.blockText(model, id)) + " · Enter로 선택, Delete로 이 블록 삭제"); }
       if (d.tip) el.title = d.tip;
       return el;
+    }
+    function previewList(list, model) {
+      var col = document.createElement("div");
+      col.className = "list";
+      list.forEach(function (cid) { if (model.B[cid]) col.appendChild(blockEl(cid, model, true)); });
+      return col;
     }
     function gapEl(key, index, dom) {
       var g = document.createElement("div");
@@ -411,10 +417,11 @@
         col.appendChild(blockEl(id, model, false));
         col.appendChild(gapEl(key, i + 1, dom));
       });
-      if (key.indexOf("body:") === 0 && mode === "free") {
-        var into = document.createElement("button");
-        into.className = "body-target"; into.dataset.into = key;
-        into.textContent = "＋ 이 안쪽에 추가"; into.disabled = locked;
+      if (key.indexOf("body:") === 0 && mode === "free" && !list.length) {
+        var into = document.createElement("div");
+        into.className = "body-drop"; into.dataset.into = key; into.tabIndex = 0;
+        into.setAttribute("role", "button");
+        into.setAttribute("aria-label", "조건 안쪽 빈 자리 · 블록을 끌어 놓으면 끼워집니다. 선택한 뒤 꾸러미에서 추가할 수도 있습니다");
         col.appendChild(into);
       }
       return col;
@@ -714,16 +721,27 @@
       }
       return null;
     }
+    /* 쌓기 블록을 끼울 자리: 손가락 위치와 끌고 있는 블록의 왼쪽 위 모서리 가운데 가까운 쪽으로 찾습니다.
+     * 조건(만약) 블록 안쪽이 비어 있으면 그 빈 자리 안에 블록을 가져다 놓기만 해도 안쪽에 끼워집니다. */
     function findGap(x, y, dom) {
       var gaps = canvas.querySelectorAll(".gap"), best = null, bestScore = 1e9;
+      var pts = [[x, y]];
+      if (drag && drag.dx !== undefined) pts.push([x - drag.dx, y - drag.dy]);
       for (var i = 0; i < gaps.length; i++) {
         var g = gaps[i];
         if (g.dataset.dom !== dom && g.dataset.dom !== "*") continue;
-        var r = g.getBoundingClientRect();
-        var dy = Math.abs(y - r.top), dx = x - r.left;
-        if (dy > 22 * zoom || dx < -40 * zoom || dx > 300 * zoom) continue;
-        var score = dy - r.left * 0.001;
-        if (score < bestScore) { bestScore = score; best = g; }
+        var r = g.getBoundingClientRect(), drop = g.nextElementSibling && g.nextElementSibling.classList.contains("body-drop") ? g.nextElementSibling.getBoundingClientRect() : null;
+        for (var k = 0; k < pts.length; k++) {
+          var px = pts[k][0], py = pts[k][1];
+          if (drop && px >= drop.left - 12 * zoom && px <= drop.right + 40 * zoom && py >= drop.top - 14 * zoom && py <= drop.bottom + 8 * zoom) {
+            if (-1 < bestScore) { bestScore = -1; best = g; }
+            continue;
+          }
+          var dy = Math.abs(py - r.top), dx = px - r.left;
+          if (dy > 22 * zoom || dx < -40 * zoom || dx > 300 * zoom) continue;
+          var score = dy - r.left * 0.001;
+          if (score < bestScore) { bestScore = score; best = g; }
+        }
       }
       return best;
     }
@@ -1143,6 +1161,18 @@
       return true;
     };
     self.exportModel = function () { return JSON.parse(JSON.stringify(M)); };
+    /* 예시 규칙 카드에 보여 줄 블록 그림(움직이지 않는 사본). 화면에 붙인 뒤 decorate 로 모양을 그립니다. */
+    self.preview = function (nodes, variables) {
+      var tmp = fresh(), wrap = document.createElement("div");
+      tmp.variables = Object.assign({}, variables || {});
+      wrap.className = "script preview";
+      wrap.appendChild(hatEl("reward"));
+      var col = previewList(nodes.map(function (n) { return build(tmp, n); }), tmp);
+      col.classList.add("under");
+      wrap.appendChild(col);
+      return wrap;
+    };
+    self.decorate = function (root) { decorate(root); };
     self.importModel = function (o) {
       if (!o || !o.B || !o.scripts || !o.scripts.reward || !o.scripts.run) return false;
       for (var k in o.B) if (!DEFS[o.B[k].type]) return false;

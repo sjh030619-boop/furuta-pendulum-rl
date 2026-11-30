@@ -42,6 +42,12 @@
   function optionalNumber(value, label) {
     return value === null ? null : number(value, 0, Number.MAX_VALUE, label);
   }
+  function extraNumber(value, label) {
+    return value === null || value === undefined ? null : number(value, 0, Number.MAX_VALUE, label);
+  }
+  function extraCount(value, label) {
+    return value === null || value === undefined ? null : integer(value, 0, 100000, label);
+  }
   function byteLength(value) { return new TextEncoder().encode(value).length; }
   function limitedText(value) {
     if (typeof value !== "string" || value.length > MAX_BYTES || byteLength(value) > MAX_BYTES) fail("프로젝트 파일은 8 MB 이하여야 합니다.");
@@ -253,7 +259,10 @@
   function metrics(value) {
     if (value === null) return null;
     object(value, "실험 요약");
-    return { up: optionalNumber(value.up, "직립 시간"), force: optionalNumber(value.force, "평균 힘"), arm: optionalNumber(value.arm, "팔 회전량") };
+    return {
+      up: optionalNumber(value.up, "직립 시간"), force: optionalNumber(value.force, "평균 힘"), arm: optionalNumber(value.arm, "팔 회전량"),
+      hold: extraNumber(value.hold, "직립 유지 시간"), power: extraNumber(value.power, "모터 출력 크기"), secs: extraNumber(value.secs, "실행 시간")
+    };
   }
   function results(value) {
     object(value, "실험 기록");
@@ -267,6 +276,9 @@
         no: no, label: text(row.label, 50000, "규칙 이름"), text: text(row.text, 50000, "규칙 설명"),
         sim: text(row.sim, 500, "시뮬레이션 기록"), kit: text(row.kit, 500, "키트 기록"),
         m: metrics(row.m), data: row.data === null ? null : runData(row.data),
+        ms: row.ms ? metrics(row.ms) : null, mk: row.mk ? metrics(row.mk) : null,
+        gate: extraCount(row.gate, "안전 시험 통과 수"), dead: extraCount(row.dead, "안전 정지 수"),
+        kitN: extraCount(row.kitN, "키트 재생 횟수") || 0, kitOk: extraCount(row.kitOk, "키트 성공 횟수") || 0,
         snapshot: row.snapshot ? experimentSnapshot(row.snapshot) : null,
         analysis: row.analysis ? analysis(row.analysis) : null
       };
